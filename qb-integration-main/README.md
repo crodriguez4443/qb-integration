@@ -1,3 +1,46 @@
+# Project costs and invoice history
+
+Agent v1.5 and Apps Script v3.7 add purchase lines and project reports. The existing
+**QuickBooks → Refresh Hours** command refreshes the following tabs from the latest pull.
+
+| Tab | What it shows |
+| --- | --- |
+| QBD Project Budget | Hours, unpriced hours, estimated labor, booked direct costs, the sheet's entered direct-cost budget, and net customer invoicing |
+| QBD Task Labor | Time by project, job, task, person, and service item. The **Rate ($/hr)** in `test_current` prices the estimate. An optional source time rate is shown for reference. |
+| QBD Project Expenses | Bills, vendor credits, standalone checks, card charges, and card credits. Each row identifies its source, payee, A/P account, expense account or item, job, and inclusion status. |
+| QBD Project Invoices | All fetched invoice and credit memo references, the applied project start, and the amounts included in each project or left unallocated. |
+
+The script locates the **Start Date**, **Rate ($/hr)**, **Billed + Unbilled to date**,
+and contract fields by their headers. An explicit project start takes precedence,
+followed by the QuickBooks job start when available. With neither, all matched invoice
+history is eligible. Invoice and purchase queries cover all available dates. The time
+pull still starts at January 1 of `YEARS_BACK` years ago (default five), and the
+budget tab shows that date. An untagged task can inherit a project from its job when
+the mapping is unambiguous. Public QuickBooks custom fields named **Job Number** and
+**Task Number** take precedence over recognized numbers in job and task names.
+
+Vendor bills count when posted. Bill payments settle those balances. Ordinary
+A/P and employee reimbursement lines with no Customer:Job coding appear for review
+along with uncoded Econolite purchase lines. The A/P account labels the payable.
+The transaction line determines the job. The direct-cost budget is displayed as
+entered because it can already contain deductions for earlier costs. Use one
+budget basis before comparing spend to that figure. The labor estimate uses the
+current sheet rates and can be incomplete where rates are blank or conflicting.
+
+### Rollout and reconciliation
+
+1. Save `Code1.6.gs` in the workbook's Apps Script editor and update the **existing**
+   Web App deployment to a new version. Confirm the deployment reports script version 3.7.
+2. Restart the Windows agent using the updated `server1.3.js` and run **Update Now**
+   in QuickBooks Web Connector. Wait for the agent console's **PUSH OK** message.
+   The Web Connector finishing its read and the sheet accepting the data are separate events.
+3. In the workbook, run **QuickBooks → Refresh Hours**. Check Anaheim SMART Grant's
+   invoice audit for 18 invoices starting September 18, 2025, totaling $1,418,592.90
+   on the December 2026 source snapshot. Compare a subcontractor bill, an employee
+   reimbursement, an Econolite purchase, and a vendor credit against Desktop Job
+   Profitability Detail for the same dates and jobs. Verify any costs entered through
+   journal entries, inventory COGS, or payroll separately.
+
 # What's what
 
 This project has four moving parts, split across two machines: the cloud

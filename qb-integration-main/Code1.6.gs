@@ -1,20 +1,19 @@
 /**
  * ConSysTec Project Status <-> QuickBooks Desktop
  *
- * Pulls actual hours per person, per project, per month from QuickBooks
- * TimeActivity records - via the local Web Connector agent in
- * tools/qbwc-agent/, since QuickBooks Desktop has no REST API - and writes
- * them to an "Hours Actual" tab, plus "Hours Billed" and "Hours Unbilled"
- * tabs that split the same time by QuickBooks' BillableStatus: hours already
- * pulled onto an invoice vs. hours that are chargeable but not invoiced yet.
- * Those two are what answer "how much of this contract is left?" - "Hours
- * Actual" contains both and must not be added to either.
- *
- * On "test_current", current and future month columns are forward-looking
- * estimates and are never written. Contract Value (CF), As Of (CD) and Rate
- * (CG) are manually maintained and are only referenced, never overwritten.
+ * The Web Connector agent stages time, billing and purchases. Refresh Hours
+ * updates the test_current grid for complete months and builds PM reports
+ * for task labor, invoices, direct costs and entered budgets.
  *
  * ---------------------------------------------------------------------------
+ * v3.7 - Financial columns follow the sheet headers. Match project activity
+ * by QuickBooks job and task. Add transaction-level billing and purchase
+ * reports and estimated labor priced at the workbook rate.
+ *
+ * v3.6 - Cell B1 on "test_current" shows "Last QB pull MM/dd/yyyy", stamped by
+ * each push. See writeLastPullStamp_. Only written when B1 is blank or already
+ * a stamp. doPost changed, so the Web App needs a new version.
+ *
  * v3.5 - Project tags ("QBD Customers" column D) are safer across syncs. A
  * push with no customers (the agent's Customer step failed) no longer clears
  * the tab, which had erased every tag for good. The push reply lists tags it
@@ -109,14 +108,9 @@
 // the editor - a question that cost real time, because Apps Script Web App
 // deployments are pinned to a saved version and editing + Ctrl+S does not
 // change what the /exec URL serves. Bump this whenever this file changes.
-var SCRIPT_VERSION = '3.5';
+var SCRIPT_VERSION = '3.7';
 
 var SOURCE_SHEET = 'test_current';
-
-// This script creates no tabs. Hours are written straight into the month grid
-// on "test_current", total cost to date into column BX and funds remaining
-// into CB; the only other sheets it touches are the four the local agent
-// pushes into, below.
 
 // Populated by the local QuickBooks Desktop agent's doPost push; read back
 // out by qbdRead_(). See "QuickBooks Desktop" section below.
@@ -126,6 +120,15 @@ var QBD_TIME_SHEET = 'QBD Time';
 // Invoices and credit memos (agent v1.4+). Credit memos are stored with a
 // negative Amount so the column simply sums to net billed.
 var QBD_INVOICES_SHEET = 'QBD Invoices';
+var QBD_DIRECT_COSTS_SHEET = 'QBD Direct Costs';
+var QBD_TASK_LABOR_SHEET = 'QBD Task Labor';
+var QBD_PROJECT_BUDGET_SHEET = 'QBD Project Budget';
+var QBD_PROJECT_INVOICES_SHEET = 'QBD Project Invoices';
+var QBD_PROJECT_EXPENSES_SHEET = 'QBD Project Expenses';
+var DIRECT_COST_FIELDS = ['Id', 'Type', 'TxnId', 'LineId', 'TxnDate', 'RefNumber',
+  'CustomerId', 'CustomerName', 'Payee', 'PayeeId', 'APAccount', 'APAccountId',
+  'ExpenseAccount', 'Item', 'BillableStatus', 'Category', 'Amount', 'Currency', 'ExchangeRate',
+  'ExpenseAccountId', 'ItemId'];
 
 // Column D of "QBD Customers": which project each QuickBooks customer rolls up
 // to. Hand-maintained, and the entire basis of the project join - so doPost()
@@ -139,36 +142,9 @@ var QBD_CUSTOMER_PROJECT_COL = 4;
 var SOURCE_HEADER_ROW = 2;
 var COL_PROJECT = 1;   // A
 var COL_PERSON = 2;    // B - full QuickBooks DisplayName, e.g. "Chan, Patrick"
-// Shifted right by 24 columns (from 52/55/57/58/59/60) when GRID_YEARS went
-// 4 -> 6: the grid now runs C..BV (72 columns) instead of C..AX (48), so
-// everything after it had to move to stay clear. The 24 columns have been
-// inserted ahead of these in the live "test_current" sheet to match.
-//
-// Shifted right by 1 more in v3.1, when "Previous years cost rollup" was
-// inserted at BX. Before that shift COL_RATE pointed at Contract Value.
-// BX was "Previous years cost rollup" (and this was COL_PREV_YEARS_BILLED)
-// until v3.2 made it total cost to date.
-var COL_COST_ROLLUP = 76;     // BX - written by refreshHours, project's first row only
-var COL_HOURS_ROLLUP = 77;    // BY - only populated on a project's first row
-var COL_FUNDS_REMAINING = 80; // CB - written by refreshHours as =CF-BX, first row only
-var COL_AS_OF = 82;           // CD
-var COL_TYPE = 83;            // CE - CPFF / Fixed Fee / Time & Materials / ...
-var COL_CONTRACT_VALUE = 84;  // CF
-var COL_RATE = 85;            // CG - $/hour, per person per project
-var COL_START_DATE = 86;      // CH - project's first row; where its invoices start counting
-
-// How far right readCurrentLayout_ has to read. Start Date is the last column
-// it needs, but naming it separately keeps the range obvious if columns move.
-var SOURCE_LAST_COL = COL_START_DATE;
-
 // The month grid: 72 columns starting at C, six calendar years wide, because
-// the headers are CONCAT formulas running A1-5 .. A1. Raised from 4 to match
-// server1.3.js's YEARS_BACK=5 (see the YEARS_BACK doc comment there) - the
-// agent's pull floor and the grid's display floor must agree, or entries the
-// agent pulls land as "unplaced" in the Refresh Hours alert instead of on the
-// sheet. The live sheet's header formulas have been extended to cover the
-// new columns, and the columns after the grid (COL_HOURS_ROLLUP onward,
-// already shifted above) physically inserted to match.
+// the headers are CONCAT formulas running A1-5 .. A1. Financial fields
+// after the grid are looked up by the header text.
 var COL_MONTH_FIRST = 3;   // C
 var GRID_YEARS = 6;
 
@@ -218,19 +194,8 @@ var COST_ROLLUP_START = {
   // 'Another Project': 'all'
 };
 
-// MUST match MAX_RETURNED.TimeTracking in tools/qbwc-agent/server1.3.js.
-//
-// qbXML is not paginated: it returns at most MaxReturned rows and offers no
-// "there were more" flag, so a query that hit the cap looks exactly like one
-// that did not. The agent logs a warning to its own console when the count
-// lands on the cap, but nobody watches that console - and the tabs that would
-// be silently short are the ones whose whole job is to be trusted for billing.
-// So the check is repeated here, where the rows are actually read, and the
-// result goes in the alert where someone will see it.
-var QBD_TIME_ROW_CAP = 50000;
-
-// MUST match MAX_RETURNED.Invoice in server1.3.js, for the same reason. A
-// short invoice pull understates column BX with no other symptom.
+// A legacy agent used this one-shot invoice limit. The paged agent can
+// legitimately return more than this number of invoices.
 var QBD_INVOICE_ROW_CAP = 20000;
 
 // ---------------------------------------------------------------------------
@@ -350,6 +315,7 @@ function showLastSync() {
     rows_(QBD_PEOPLE_SHEET, '') +
     rows_(QBD_TIME_SHEET, newest_(QBD_TIME_SHEET, 2)) +
     rows_(QBD_INVOICES_SHEET, newest_(QBD_INVOICES_SHEET, 3)) +
+    rows_(QBD_DIRECT_COSTS_SHEET, newest_(QBD_DIRECT_COSTS_SHEET, 5)) +
     tags);
 }
 
@@ -525,6 +491,7 @@ function dataRows_(ss, name) {
 }
 
 function doPost(e) {
+  var lock;
   try {
     if (!e || !e.postData || !e.postData.contents) {
       throw new Error('No POST body received - e.postData.contents was empty. ' +
@@ -553,10 +520,24 @@ function doPost(e) {
         (found.errors.join(' | ') || 'no method succeeded'));
     }
     var ss = found.ss;
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(30000)) throw new Error('QuickBooks sync is busy. Retry this pull.');
+    var properties = PropertiesService.getScriptProperties();
+    if (properties.getProperty('QBD_PAGED_INVOICES') === 'true' && payload.snapshotVersion !== 2) {
+      throw new Error('Use the updated QuickBooks agent to refresh this workbook.');
+    }
 
     var customers = payload.customers || [];
     var people = payload.people || [];
     var timeEntries = payload.timeEntries || [];
+    var invoices = payload.invoices;
+    var directCosts = payload.directCosts;
+    if (payload.snapshotVersion === 2 &&
+        (!Array.isArray(customers) || !customers.length || !Array.isArray(people) ||
+         !Array.isArray(timeEntries) || !Array.isArray(invoices) || !Array.isArray(directCosts))) {
+      throw new Error('QuickBooks sent an incomplete snapshot.');
+    }
+    properties.setProperty('QBD_PULL_STATE', 'writing');
 
     // Column D ("Project") is maintained by hand and is the entire basis of the
     // project join, but writeQbdSheet_ clears the tab before writing. Read the
@@ -570,23 +551,27 @@ function doPost(e) {
     // Keep the tab as it is instead, the same way invoices are handled below.
     var carried = 0, dropped = [];
     if (customers.length) {
-      var priorNames = {};
-      var priorProjects = readCustomerProjects_(ss, priorNames);
-      var used = {};
+      var prior = customerTags_(ss);
+      var incomingIds = uniqueCustomerIds_(customers);
+      var reserved = new Set(Object.keys(incomingIds).map(function (id) { return prior.byId[id]; }));
+      var used = new Set();
       var customerRows = customers.map(function (c) {
         var full = c.FullyQualifiedName || c.DisplayName || '';
-        var key = normalize_(full);
-        var project = priorProjects[key] || '';
-        if (project) { carried++; used[key] = true; }
-        return [c.Id, c.DisplayName || '', full, project];
+        var byName = prior.byName[customerNameKey_(full)];
+        var match = (incomingIds[c.Id] && prior.byId[c.Id]) || (!reserved.has(byName) && byName);
+        var project = match && match !== AMBIGUOUS && !used.has(match) ? match.Project : '';
+        if (project) { carried++; used.add(match); }
+        var metadata = payload.snapshotVersion === 2 ? c : (match && match !== AMBIGUOUS ? match : c);
+        return [c.Id, c.DisplayName || '', full, project, metadata.ParentId || '',
+          metadata.ParentName || '', metadata.JobStartDate || '', metadata.JobNumber || '',
+          metadata.TaskNumber || ''];
       });
-      // Tags whose customer is no longer in QuickBooks under that name
-      // (renamed, moved under another job, deleted). Reported, not kept.
-      Object.keys(priorProjects).forEach(function (k) {
-        if (!used[k]) dropped.push(priorNames[k] + ' -> ' + priorProjects[k]);
+      prior.rows.forEach(function (c) {
+        if (c.Project && !used.has(c)) dropped.push(c.FullyQualifiedName + ' -> ' + c.Project);
       });
       writeQbdSheet_(ss, QBD_CUSTOMERS_SHEET,
-        ['Id', 'DisplayName', 'FullyQualifiedName', 'Project'], customerRows);
+        ['Id', 'DisplayName', 'FullyQualifiedName', 'Project', 'ParentId', 'ParentName',
+         'JobStartDate', 'JobNumber', 'TaskNumber'], customerRows);
     }
 
     writeQbdSheet_(ss, QBD_PEOPLE_SHEET, ['Id', 'DisplayName', 'Type'],
@@ -594,18 +579,19 @@ function doPost(e) {
 
     writeQbdSheet_(ss, QBD_TIME_SHEET,
       ['Id', 'TxnDate', 'PersonType', 'PersonId', 'PersonName', 'CustomerId', 'CustomerName',
-       'Hours', 'Minutes', 'StartTime', 'EndTime', 'BillableStatus', 'Description'],
+       'Hours', 'Minutes', 'StartTime', 'EndTime', 'BillableStatus', 'Description',
+       'ServiceItemId', 'ServiceItem', 'QuickBooksTimeRate'],
       timeEntries.map(function (t) {
         return [t.Id, t.TxnDate || '', t.PersonType || '', t.PersonId || '', t.PersonName || '',
           t.CustomerId || '', t.CustomerName || '', t.Hours != null ? t.Hours : '',
           t.Minutes != null ? t.Minutes : '', t.StartTime || '', t.EndTime || '',
-          t.BillableStatus || '', t.Description || ''];
+          t.BillableStatus || '', t.Description || '', t.ServiceItemId || '', t.ServiceItem || '',
+          t.QuickBooksTimeRate == null ? '' : t.QuickBooksTimeRate];
       }));
 
     // Only rewritten when the push actually carries invoices. An agent older
     // than v1.4 sends no "invoices" key at all, and treating that as "zero
     // invoices" would wipe the tab and zero column BX on the next refresh.
-    var invoices = payload.invoices;
     if (Array.isArray(invoices)) {
       writeQbdSheet_(ss, QBD_INVOICES_SHEET,
         ['Id', 'Type', 'TxnDate', 'RefNumber', 'CustomerId', 'CustomerName', 'Amount'],
@@ -615,7 +601,20 @@ function doPost(e) {
         }));
     }
 
-    PropertiesService.getScriptProperties().setProperty('QBD_LAST_PUSH', new Date().toISOString());
+    if (Array.isArray(directCosts)) {
+      writeQbdSheet_(ss, QBD_DIRECT_COSTS_SHEET, DIRECT_COST_FIELDS, directCosts.map(function (line) {
+        return DIRECT_COST_FIELDS.map(function (field) { return line[field] == null ? '' : line[field]; });
+      }));
+    }
+    var pushedAt = new Date();
+    SpreadsheetApp.flush();
+    properties.setProperties({
+      QBD_LAST_PUSH: pushedAt.toISOString(),
+      QBD_TIME_FROM: ymdOf_(payload.timeFrom),
+      QBD_PAGED_INVOICES: payload.snapshotVersion === 2 ? 'true' : 'false',
+      QBD_PULL_STATE: 'ready'
+    });
+    var pullStamp = writeLastPullStamp_(ss, pushedAt);
     // For Show Last QuickBooks Sync. Capped well under the 9 KB a property holds.
     var droppedShown = [];
     dropped.some(function (d) {
@@ -639,6 +638,8 @@ function doPost(e) {
       people: people.length,
       timeEntries: timeEntries.length,
       invoices: Array.isArray(invoices) ? invoices.length : 'not sent (agent older than v1.4)',
+      directCosts: Array.isArray(directCosts) ? directCosts.length : 'not sent',
+      lastPullStamp: pullStamp,
       timestamp: new Date().toISOString()
     })).setMimeType(ContentService.MimeType.JSON);
 
@@ -663,6 +664,8 @@ function doPost(e) {
     if (hint) body.diagnosis = hint;
     return ContentService.createTextOutput(JSON.stringify(body))
       .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    if (lock && lock.hasLock()) lock.releaseLock();
   }
 }
 
@@ -672,25 +675,93 @@ function doPost(e) {
  * spacing. Keyed by name rather than id on purpose - see buildQboIndexes_ on
  * why customer ids in this data cannot be trusted as keys.
  */
-function readCustomerProjects_(ss, names) {
-  var map = {};
-  names = names || {};   // optional out: normalized key -> name as written
-  var sheet = ss.getSheetByName(QBD_CUSTOMERS_SHEET);
-  if (!sheet) return map;
-
-  var lastRow = sheet.getLastRow();
-  if (lastRow < 2 || sheet.getLastColumn() < QBD_CUSTOMER_PROJECT_COL) return map;
-
-  var rows = sheet.getRange(2, 1, lastRow - 1, QBD_CUSTOMER_PROJECT_COL).getValues();
-  rows.forEach(function (r) {
-    var full = String(r[2] || r[1] || '').trim();
-    var project = String(r[QBD_CUSTOMER_PROJECT_COL - 1] || '').trim();
-    if (full && project) {
-      map[normalize_(full)] = project;
-      names[normalize_(full)] = full;
-    }
+function readCustomerProjects_(ss) {
+  var map = Object.create(null);
+  customerTags_(ss).rows.forEach(function (c) {
+    if (c.Project) map[customerNameKey_(c.FullyQualifiedName)] = c.Project;
   });
   return map;
+}
+
+function customerTags_(ss) {
+  var sheet = ss.getSheetByName(QBD_CUSTOMERS_SHEET);
+  var rows = !sheet || sheet.getLastRow() < 2 ? [] :
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues().map(customerRow_);
+  var byId = uniqueCustomerIds_(rows);
+  var byName = Object.create(null);
+  rows.forEach(function (c) {
+    var key = customerNameKey_(c.FullyQualifiedName);
+    if (key) byName[key] = byName[key] ? AMBIGUOUS : c;
+  });
+  return { rows: rows, byId: byId, byName: byName };
+}
+
+function customerRow_(r) {
+  return {
+    Id: String(r[0] == null ? '' : r[0]), DisplayName: String(r[1] || ''),
+    FullyQualifiedName: String(r[2] || r[1] || ''),
+    Project: String(r[QBD_CUSTOMER_PROJECT_COL - 1] || '').trim(),
+    ParentId: String(r[4] || ''), ParentName: String(r[5] || ''),
+    JobStartDate: ymdOf_(r[6]), JobNumber: String(r[7] || ''), TaskNumber: String(r[8] || '')
+  };
+}
+
+function customerNameKey_(name) {
+  return String(name || '').trim().toLowerCase();
+}
+
+function customerAncestors_(full) {
+  var parts = String(full || '').split(':');
+  return parts.slice(0, -1).map(function (part, i) {
+    return customerNameKey_(parts.slice(0, i + 1).join(':'));
+  });
+}
+
+function uniqueCustomerIds_(customers) {
+  var byId = Object.create(null);
+  var seen = new Set();
+  customers.forEach(function (c) {
+    var id = String(c.Id || '').trim();
+    if (!id || /^0+$/.test(id) || /^(?:null|undefined)$/i.test(id)) return;
+    if (seen.has(id)) delete byId[id];
+    else byId[id] = c;
+    seen.add(id);
+  });
+  return byId;
+}
+
+/**
+ * Puts "Last QB pull MM/dd/yyyy" in cell B1 of the source sheet, so anyone
+ * reading the sheet can see how fresh the QuickBooks data behind it is. It
+ * records when the push ARRIVED, not when Refresh Hours last rebuilt the grid
+ * from it - run Refresh Hours after a pull to bring the numbers up to date.
+ *
+ * B1 sits above the header row (B2 is the "Personnel" header), which this script never reads (the layout scan
+ * starts below SOURCE_HEADER_ROW), but a person may have put a label there. It
+ * is only written when blank or already a stamp, so a header is never replaced
+ * silently. Returns what happened for the push reply, and never throws: the
+ * data is already in the sheet by now, and a cosmetic cell must not turn a
+ * good push into a reported failure.
+ */
+var LAST_PULL_PREFIX = 'Last QB pull ';
+var LAST_PULL_CELL = 'B1';
+
+function writeLastPullStamp_(ss, when) {
+  try {
+    var sheet = ss.getSheetByName(SOURCE_SHEET);
+    if (!sheet) return 'skipped - no "' + SOURCE_SHEET + '" tab';
+    var cell = sheet.getRange(LAST_PULL_CELL);
+    var current = String(cell.getValue());
+    if (current !== '' && current.indexOf(LAST_PULL_PREFIX) !== 0) {
+      return 'skipped - ' + LAST_PULL_CELL + ' already holds "' + current + '"';
+    }
+    var text = LAST_PULL_PREFIX +
+      Utilities.formatDate(when, ss.getSpreadsheetTimeZone(), 'MM/dd/yyyy');
+    cell.setValue(text);
+    return text;
+  } catch (err) {
+    return 'failed - ' + err.message;
+  }
 }
 
 function writeQbdSheet_(ss, name, headers, rows) {
@@ -701,10 +772,32 @@ function writeQbdSheet_(ss, name, headers, rows) {
     }
   });
   var sheet = ss.getSheetByName(name) || ss.insertSheet(name);
-  sheet.clear();
+  var extraRows = rows.length + 1 - sheet.getMaxRows();
+  var extraColumns = headers.length - sheet.getMaxColumns();
+  if (extraRows > 0) sheet.insertRowsAfter(sheet.getMaxRows(), extraRows);
+  if (extraColumns > 0) sheet.insertColumnsAfter(sheet.getMaxColumns(), extraColumns);
+  var previousRows = sheet.getLastRow();
+  var previousColumns = sheet.getLastColumn();
   sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
   if (rows.length) {
-    sheet.getRange(2, 1, rows.length, headers.length).setValues(rows);
+    headers.forEach(function (name, i) {
+      if (/(?:id|number|txnDate)$/i.test(name) || /^(?:[A-Za-z]+ )+(?:ID|Number)$/.test(name)) {
+        sheet.getRange(2, i + 1, rows.length, 1).setNumberFormat('@');
+      }
+    });
+    sheet.getRange(2, 1, rows.length, headers.length).setValues(rows.map(function (row) {
+      return row.map(function (value) {
+        return typeof value === 'string' && value.charAt(0) === '=' ? "'" + value : value;
+      });
+    }));
+  }
+  if (previousRows > rows.length + 1) {
+    sheet.getRange(rows.length + 2, 1, previousRows - rows.length - 1,
+      Math.max(previousColumns, headers.length)).clearContent();
+  }
+  if (previousColumns > headers.length) {
+    sheet.getRange(1, headers.length + 1, Math.max(rows.length + 1, previousRows),
+      previousColumns - headers.length).clearContent();
   }
   sheet.setFrozenRows(1);
   return sheet;
@@ -723,6 +816,7 @@ function writeQbdSheet_(ss, name, headers, rows) {
  */
 function qbdRead_(entity) {
   var ss = SpreadsheetApp.getActive();
+  var timezone = ss.getSpreadsheetTimeZone();
 
   function readRows_(sheetName) {
     var sheet = ss.getSheetByName(sheetName);
@@ -730,17 +824,7 @@ function qbdRead_(entity) {
     return sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
   }
 
-  if (entity === 'Customer') {
-    return readRows_(QBD_CUSTOMERS_SHEET).map(function (r) {
-      return {
-        Id: String(r[0]),
-        DisplayName: String(r[1] || ''),
-        FullyQualifiedName: String(r[2] || r[1] || ''),
-        // Column D, hand-maintained: the project this customer rolls up to.
-        Project: String(r[QBD_CUSTOMER_PROJECT_COL - 1] || '')
-      };
-    });
-  }
+  if (entity === 'Customer') return readRows_(QBD_CUSTOMERS_SHEET).map(customerRow_);
 
   if (entity === 'Employee' || entity === 'Vendor') {
     return readRows_(QBD_PEOPLE_SHEET)
@@ -754,9 +838,7 @@ function qbdRead_(entity) {
   // Date-to-string formatting) to avoid the UTC month-boundary shift
   // readCurrentLayout_'s Date guard above is already written to avoid.
   function ymd_(raw) {
-    return (raw instanceof Date)
-      ? raw.getFullYear() + '-' + pad2_(raw.getMonth() + 1) + '-' + pad2_(raw.getDate())
-      : String(raw || '');
+    return ymdOf_(raw, timezone);
   }
 
   if (entity === 'Invoice') {
@@ -773,6 +855,17 @@ function qbdRead_(entity) {
     });
   }
 
+  if (entity === 'DirectCost') {
+    return readRows_(QBD_DIRECT_COSTS_SHEET).map(function (r) {
+      var line = {};
+      DIRECT_COST_FIELDS.forEach(function (key, i) { line[key] = r[i]; });
+      line.TxnDate = ymd_(line.TxnDate);
+      line.Amount = numericCell_(line.Amount);
+      line.ExchangeRate = numericCell_(line.ExchangeRate);
+      return line;
+    });
+  }
+
   if (entity === 'TimeActivity') {
     return readRows_(QBD_TIME_SHEET).map(function (r) {
       var personType = String(r[2] || '');
@@ -781,13 +874,16 @@ function qbdRead_(entity) {
         TxnDate: ymd_(r[1]),
         NameOf: personType,
         BillableStatus: String(r[11] || ''),
-        Description: String(r[12] || '')
+        Description: String(r[12] || ''),
+        PersonName: String(r[4] || ''), PersonId: String(r[3] || ''),
+        ServiceItemId: String(r[13] || ''), ServiceItem: String(r[14] || ''),
+        QuickBooksTimeRate: numericCell_(r[15])
       };
       var personRef = { value: String(r[3] || ''), name: String(r[4] || '') };
       if (personType === 'Vendor') ta.VendorRef = personRef;
       else if (personType === 'Employee') ta.EmployeeRef = personRef;
 
-      if (r[5] !== '' && r[5] != null) ta.CustomerRef = { value: String(r[5]), name: String(r[6] || '') };
+      if (r[5] || r[6]) ta.CustomerRef = { value: String(r[5] || ''), name: String(r[6] || '') };
       if (r[7] !== '' && r[7] != null) ta.Hours = Number(r[7]);
       if (r[8] !== '' && r[8] != null) ta.Minutes = Number(r[8]);
       if (r[9]) ta.StartTime = String(r[9]);
@@ -824,16 +920,47 @@ function qbdRead_(entity) {
  */
 var FOOTER_MARKER = 'total hours'; // column B of the footer's first row
 
-function readCurrentLayout_() {
-  var sheet = SpreadsheetApp.getActive().getSheetByName(SOURCE_SHEET);
+function currentColumns_(sheet) {
+  var first = COL_MONTH_FIRST + GRID_YEARS * 12;
+  var width = sheet.getLastColumn() - first + 1;
+  if (width < 1) throw new Error('Financial headers are missing from "' + SOURCE_SHEET + '".');
+  var headers = sheet.getRange(SOURCE_HEADER_ROW, first, 1, width).getValues()[0].map(normalize_);
+
+  function column_(labels, optional) {
+    var aliases = labels.map(normalize_);
+    var matches = [];
+    headers.forEach(function (label, i) {
+      if (aliases.indexOf(label) >= 0) matches.push(first + i);
+    });
+    if (matches.length === 1) return matches[0];
+    if (optional && !matches.length) return 0;
+    throw new Error('Expected one "' + labels[0] + '" header after the month grid on "' +
+      SOURCE_SHEET + '", found ' + matches.length + '.');
+  }
+
+  return {
+    billing: column_(['Billed + Unbilled to date', 'Total cost rollup', 'Previous years cost rollup']),
+    remaining: column_(['Contract $ Remaining', 'Funds Remaining']),
+    contract: column_(['Total Contract Value', 'Contract Value']),
+    rate: column_(['Rate ($/hr)', 'Rate']),
+    start: column_(['Start Date']),
+    directBudget: column_(['Direct Cost Budget'], true),
+    width: sheet.getLastColumn()
+  };
+}
+
+function readCurrentLayout_(sheet, columns, tagged) {
+  sheet = sheet || SpreadsheetApp.getActive().getSheetByName(SOURCE_SHEET);
   if (!sheet) throw new Error('No sheet named "' + SOURCE_SHEET + '".');
+  columns = columns || currentColumns_(sheet);
 
   var lastRow = sheet.getLastRow();
   if (lastRow <= SOURCE_HEADER_ROW) return [];
-  var values = sheet.getRange(1, 1, lastRow, SOURCE_LAST_COL).getValues();
+  var values = sheet.getRange(1, 1, lastRow, columns.width).getValues();
 
   var projects = [];
   var current = null;
+  var timezone = sheet.getParent().getSpreadsheetTimeZone();
 
   // 0-indexed, so starting at SOURCE_HEADER_ROW lands on the first data row.
   for (var r = SOURCE_HEADER_ROW; r < lastRow; r++) {
@@ -846,13 +973,18 @@ function readCurrentLayout_() {
 
     // A date in column A is the sheet's own timestamp row, not a project.
     var name = (project instanceof Date) ? '' : String(project || '').trim();
+    var contract = values[r][columns.contract - 1];
+    var start = ymdOf_(values[r][columns.start - 1], timezone);
+    var directBudget = columns.directBudget ? values[r][columns.directBudget - 1] : '';
 
-    if (name) {
+    if (name && (!current || (tagged && tagged[normalize_(name)]) ||
+        start || numericCell_(contract) != null || numericCell_(directBudget) != null)) {
       current = {
         name: name,
         headerRow: rowNum,
-        contractValue: values[r][COL_CONTRACT_VALUE - 1],  // number, or whatever is typed there
-        startDate: values[r][COL_START_DATE - 1],          // a Date, or blank
+        contractValue: contract,
+        startDate: start,
+        directBudget: directBudget,
         people: []
       };
       projects.push(current);
@@ -868,13 +1000,22 @@ function readCurrentLayout_() {
         current.people.push({
           row: rowNum,
           name: personName,
-          rate: Number(values[r][COL_RATE - 1]) || 0
+          rate: numericCell_(values[r][columns.rate - 1])
         });
       }
     }
   }
 
-  return projects.filter(function (p) { return p.name && p.people.length; });
+  return projects.filter(function (p) {
+    return p.people.length || p.startDate || numericCell_(p.contractValue) != null ||
+      numericCell_(p.directBudget) != null || (tagged && tagged[normalize_(p.name)]);
+  });
+}
+
+function numericCell_(value) {
+  if (value === '' || value == null || typeof value === 'boolean' || value instanceof Date) return null;
+  var number = Number(String(value).trim().replace(/[$,\s]/g, ''));
+  return Number.isFinite(number) && /\d/.test(String(value)) ? number : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -917,15 +1058,17 @@ function buildQboIndexes_() {
   var employees = qboQueryAll_('Employee');
   var vendors = qboQueryAll_('Vendor');
 
-  var projectByCustomerName = {};
-  var projectByCustomerId = {};
+  var customerByName = Object.create(null);
+  var customerById = uniqueCustomerIds_(customers);
+  var tagsBelow = Object.create(null);
   var projectsTagged = {};   // normalized project name -> as written in column D
   var untaggedCustomers = [];
-  var idSeen = {};
 
   customers.forEach(function (c) {
     var full = c.FullyQualifiedName || c.DisplayName || '';
     var project = String(c.Project || '').trim();
+    var key = customerNameKey_(full);
+    if (key) customerByName[key] = customerByName[key] ? AMBIGUOUS : c;
 
     // No Project tag: skip it, by design. Its hours are still accounted for on
     // "QBO Unmapped" - they just don't land on a project block.
@@ -935,16 +1078,10 @@ function buildQboIndexes_() {
     }
 
     projectsTagged[normalize_(project)] = project;
-    if (full) projectByCustomerName[normalize_(full)] = project;
-
-    var id = String(c.Id || '').trim();
-    if (!id || id === '0') return;
-    if (idSeen[id]) {
-      projectByCustomerId[id] = AMBIGUOUS;
-      return;
-    }
-    idSeen[id] = true;
-    projectByCustomerId[id] = project;
+    customerAncestors_(full).forEach(function (parent) {
+      var tags = tagsBelow[parent] || (tagsBelow[parent] = Object.create(null));
+      tags[normalize_(project)] = project;
+    });
   });
 
   var people = []
@@ -969,8 +1106,9 @@ function buildQboIndexes_() {
   return {
     customers: customers,
     people: people,
-    projectByCustomerName: projectByCustomerName,
-    projectByCustomerId: projectByCustomerId,
+    customerByName: customerByName,
+    customerById: customerById,
+    tagsBelow: tagsBelow,
     projectsTagged: projectsTagged,
     untaggedCustomers: untaggedCustomers,
     personByName: personByName
@@ -983,13 +1121,95 @@ function buildQboIndexes_() {
  * buildQboIndexes_ about id "0".
  */
 function resolveProject_(idx, customerId, customerName) {
-  var byName = idx.projectByCustomerName[normalize_(customerName)];
-  if (byName) return byName;
+  var chain = customerChain_(idx, customerId, customerName);
+  var jobKey = customerNameKey_(workIdentity_(idx, customerId, customerName).jobName);
+  for (var i = chain.length - 1; i >= 0; i--) {
+    var key = customerNameKey_(chain[i].FullyQualifiedName);
+    if (chain[i].Project) {
+      var descendants = idx.tagsBelow[key] || {};
+      var tags = Object.keys(descendants);
+      if (i === chain.length - 1 || !tags.length ||
+          (tags.length === 1 && descendants[normalize_(chain[i].Project)])) return chain[i].Project;
+      return '';
+    }
+    if (key === jobKey) break;
+  }
+  return '';
+}
 
-  var id = String(customerId || '').trim();
-  if (!id || id === '0') return '';
-  var byId = idx.projectByCustomerId[id];
-  return (byId && byId !== AMBIGUOUS) ? byId : '';
+function findCustomer_(idx, id, fullName) {
+  var match = idx.customerById[String(id || '').trim()] ||
+    idx.customerByName[customerNameKey_(fullName)];
+  return match && match !== AMBIGUOUS ? match : null;
+}
+
+function customerChain_(idx, id, fullName) {
+  var match = findCustomer_(idx, id, fullName);
+  if (!match && !fullName) return [];
+  var path = match ? match.FullyQualifiedName : fullName;
+  var leaf = path.split(':').pop();
+  var chain = [match || { Id: id, FullyQualifiedName: path, DisplayName: leaf }];
+  var seen = new Set([customerNameKey_(path)]);
+  while (path.lastIndexOf(':') > 0 || (match && (match.ParentId || match.ParentName))) {
+    var parentPath = match && match.ParentName || path.slice(0, Math.max(0, path.lastIndexOf(':')));
+    match = findCustomer_(idx, match && match.ParentId, parentPath);
+    path = match ? match.FullyQualifiedName : parentPath;
+    var key = customerNameKey_(path);
+    if (!key || seen.has(key)) break;
+    seen.add(key);
+    chain.unshift(match || { FullyQualifiedName: path, DisplayName: path.split(':').pop() });
+  }
+  return chain;
+}
+
+function workIdentity_(idx, id, fullName) {
+  if (!idx.workIdentity) idx.workIdentity = new Map();
+  var identityKey = JSON.stringify([String(id || ''), customerNameKey_(fullName)]);
+  var cached = idx.workIdentity.get(identityKey);
+  if (cached) return cached;
+  var chain = customerChain_(idx, id, fullName);
+  var leaf = chain[chain.length - 1] || {};
+  var firstTask = -1;
+  var taskNumbers = [];
+  chain.forEach(function (part, i) {
+    var match = /(?:^|[-\s])(?:task\s*|T)([0-9]+[a-z]?(?:\.[0-9]+[a-z]?)*)(?=$|[-\s])/i
+      .exec(part.DisplayName || '');
+    var subtask = /(?:^|[-\s])ST\s*([0-9]+[a-z]?(?:\.[0-9]+[a-z]?)*)(?=$|[-\s])/i
+      .exec(part.DisplayName || '');
+    var number = part.TaskNumber || (match && match[1]);
+    if (!number) return;
+    if (firstTask < 0) firstTask = i;
+    if (taskNumbers[taskNumbers.length - 1] !== number) taskNumbers.push(number);
+    if (subtask) taskNumbers.push('ST ' + subtask[1]);
+  });
+  var jobIndex = Math.max(0, firstTask < 0 ? chain.length - 1 : firstTask - 1);
+  var job = chain[jobIndex] || {};
+  function number_(part) {
+    var match = /^(\d{4}(?:-\d+)*)\s*(?:-|$)/.exec(part.DisplayName || '');
+    return part.JobNumber || (match ? match[1] : '');
+  }
+  var jobNumber = number_(job);
+  // A job-coded expense bucket such as 4214-Z-DirectReimbExp sits under
+  // job 4214 even though it lacks a "T" task label.
+  for (var j = jobIndex - 1; j >= 0; j--) {
+    var ancestorNumber = number_(chain[j]);
+    if (ancestorNumber && (!jobNumber || ancestorNumber === jobNumber)) {
+      job = chain[j];
+      jobNumber = ancestorNumber;
+    } else if (ancestorNumber && jobNumber) break;
+  }
+  var identity = {
+    jobId: job.Id || '', jobName: job.FullyQualifiedName || '',
+    jobNumber: jobNumber,
+    jobStart: job.JobStartDate || '',
+    customerId: leaf.Id || '', path: leaf.FullyQualifiedName || '',
+    taskNumber: taskNumbers.join(' / '),
+    taskName: firstTask < 0 ? '' : chain.slice(firstTask).map(function (part) {
+      return part.DisplayName;
+    }).join(' / ')
+  };
+  idx.workIdentity.set(identityKey, identity);
+  return identity;
 }
 
 /**
@@ -1003,8 +1223,8 @@ function resolveProject_(idx, customerId, customerName) {
  */
 function checkProjectTags() {
   var ui = SpreadsheetApp.getUi();
-  var layout = readCurrentLayout_();
   var idx = buildQboIndexes_();
+  var layout = readCurrentLayout_(null, null, idx.projectsTagged);
   var join = buildJoin_(idx, layout);
 
   var taggedProjects = Object.keys(idx.projectsTagged).length;
@@ -1030,7 +1250,7 @@ function checkProjectTags() {
   }
 
   if (parentList.length) {
-    msg += 'Customers with a blank column D (their hours are skipped):\n' +
+    msg += 'Customers with a blank column D (a parent job may supply the project):\n' +
       parentList.slice(0, 12).map(function (p) {
         return '- ' + p + ' (' + parents[p] + ' customer' + (parents[p] === 1 ? '' : 's') + ')';
       }).join('\n') +
@@ -1127,7 +1347,7 @@ function entryPerson_(ta) {
     if (ta.EmployeeRef) { ref = ta.EmployeeRef; type = 'Employee'; }
     else if (ta.VendorRef) { ref = ta.VendorRef; type = 'Vendor'; }
   }
-  if (!ref) return { key: '', id: '', type: '', name: '(no name on entry)' };
+  if (!ref) return { key: '', id: ta.PersonId || '', type: '', name: ta.PersonName || '(no name on entry)' };
 
   return {
     key: personKey_(type, ref.value),
@@ -1205,13 +1425,38 @@ function buildJoin_(idx, layout) {
 }
 
 function refreshHours() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    SpreadsheetApp.getUi().alert('QuickBooks sync is busy. Try Refresh Hours again shortly.');
+    return;
+  }
+  try {
+    var msg = refreshHours_();
+    SpreadsheetApp.flush();
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+  if (msg) SpreadsheetApp.getUi().alert(msg);
+}
+
+function refreshHours_() {
   var ss = SpreadsheetApp.getActive();
   var ui = SpreadsheetApp.getUi();
   var sheet = ss.getSheetByName(SOURCE_SHEET);
   if (!sheet) throw new Error('No sheet named "' + SOURCE_SHEET + '".');
+  if (PropertiesService.getScriptProperties().getProperty('QBD_PULL_STATE') === 'writing') {
+    return 'The last QuickBooks sheet update did not finish. Complete a new pull before refreshing.';
+  }
 
-  var layout = readCurrentLayout_();
+  var columns;
+  try {
+    columns = currentColumns_(sheet);
+  } catch (err) {
+    ui.alert(err.message);
+    return;
+  }
   var idx = buildQboIndexes_();
+  var layout = readCurrentLayout_(sheet, columns, idx.projectsTagged);
   var join = buildJoin_(idx, layout);
 
   if (!layout.length) {
@@ -1240,33 +1485,16 @@ function refreshHours() {
     return;
   }
 
-  // writeGrid_ below writes columns COL_MONTH_FIRST..COL_MONTH_FIRST+72-1
-  // and readCurrentLayout_ reads through SOURCE_LAST_COL (COL_RATE) - both
-  // assume the hand-maintained Hours Rollup / Funds Remaining / As Of / Type
-  // / Contract Value / Rate columns sit at their expected positions. If a
-  // future GRID_YEARS change (or any other reshuffle) ever outruns the live
-  // sheet again, the grid write would land on top of those columns instead
-  // of the intended blank ones. Bail rather than risk that.
-  if (sheet.getLastColumn() < SOURCE_LAST_COL) {
-    ui.alert('"' + SOURCE_SHEET + '" only has ' + sheet.getLastColumn() + ' columns, but ' +
-      'this script expects data through column ' + SOURCE_LAST_COL + ' (GRID_YEARS = ' +
-      GRID_YEARS + '). Stopping before writing anything.\n\n' +
-      'The live sheet\'s columns no longer match what this script expects - check that ' +
-      'COL_COST_ROLLUP, COL_HOURS_ROLLUP, COL_FUNDS_REMAINING, COL_AS_OF, COL_TYPE, COL_CONTRACT_VALUE, ' +
-      'COL_RATE and COL_START_DATE still point at the right columns before running this again.');
-    return;
-  }
-
   // ---- resolve ---------------------------------------------------------
   var entries = qboQueryAll_('TimeActivity');
   var targets = resolveEntries_(entries, idx, join, rowIndex_(layout).rowOf);
 
   // Anyone with hours on a project but no row under it gets a row now, before
   // anything is aggregated, so those hours land in the grid on this same run.
-  var people = addMissingPeople_(sheet, layout, idx, join, grid, targets);
+  var people = addMissingPeople_(sheet, layout, idx, join, grid, targets, columns);
   if (people.added.length) {
     SpreadsheetApp.flush();
-    layout = readCurrentLayout_();   // every row below an insert has moved
+    layout = readCurrentLayout_(sheet, columns, idx.projectsTagged);   // row numbers have moved
     join = buildJoin_(idx, layout);
     targets = resolveEntries_(entries, idx, join, rowIndex_(layout).rowOf);
   }
@@ -1318,8 +1546,9 @@ function refreshHours() {
 
   var written = writeGrid_(sheet, layout, grid, byCell, dataSince, dataUntil);
   var roll = buildCostRollup_(layout, idx, join, targets);
-  var cost = writeCostRollup_(sheet, layout, roll);
-  var funds = writeFundsRemaining_(sheet, layout, roll);
+  var cost = writeCostRollup_(sheet, layout, roll, columns);
+  var funds = writeFundsRemaining_(sheet, layout, roll, columns);
+  var report = writeProjectReports_(ss, layout, idx, join, targets, roll);
 
   // ---- report ----------------------------------------------------------
   var msg = 'Hours refreshed on "' + SOURCE_SHEET + '".\n\n' +
@@ -1330,9 +1559,10 @@ function refreshHours() {
       : written.firstLabel + ' through ' + written.lastLabel) + '.\n' +
     written.billedOnly + ' cell(s) fully billed, ' + written.mixed + ' mixed.\n\n';
 
-  msg += peopleAddedReport_(people, layout);
-  msg += costRollupReport_(roll, cost);
-  msg += fundsRemainingReport_(funds) + '\n';
+  msg += peopleAddedReport_(people, layout, columns);
+  msg += costRollupReport_(roll, cost, columns);
+  msg += fundsRemainingReport_(funds, columns) + '\n';
+  msg += report + '\n';
 
   msg += 'QuickBooks data covers ' +
     (dataSince ? monthLabel_(dataSince.slice(0, 7)) : '(none)') + ' to ' +
@@ -1368,7 +1598,7 @@ function refreshHours() {
   }
   if (join.problems.length) msg += '\n\nPersonnel problems:\n- ' + join.problems.join('\n- ');
 
-  ui.alert(msg);
+  return msg;
 }
 
 /**
@@ -1435,6 +1665,10 @@ function writeGrid_(sheet, layout, grid, byCell, dataSince, dataUntil) {
   layout.forEach(function (p) {
     p.people.forEach(function (person) { rowNums.push(person.row); });
   });
+  if (!rowNums.length || !dataSince || !dataUntil || !grid.lastWritable) {
+    return { hours: 0, cells: 0, billedOnly: 0, mixed: 0,
+      firstLabel: '(nothing)', lastLabel: '(nothing)' };
+  }
   var firstRow = Math.min.apply(null, rowNums);
   var lastRow = Math.max.apply(null, rowNums);
   var nRows = lastRow - firstRow + 1;
@@ -1442,6 +1676,10 @@ function writeGrid_(sheet, layout, grid, byCell, dataSince, dataUntil) {
 
   var range = sheet.getRange(firstRow, firstCol, nRows, nCols);
   var values = range.getValues();
+  var formulas = range.getFormulas();
+  formulas.forEach(function (row, r) {
+    row.forEach(function (formula, c) { if (formula) values[r][c] = formula; });
+  });
   var fontWeights = range.getFontWeights();
   var fontColors = range.getFontColors();
 
@@ -1532,14 +1770,21 @@ function writeGrid_(sheet, layout, grid, byCell, dataSince, dataUntil) {
  * must not double-count), plus each person row's Rate.
  */
 function rowIndex_(layout) {
-  var rowOf = {}, rateOf = {};
+  var rowOf = {}, rateOf = {}, ambiguousRates = new Set();
   layout.forEach(function (p) {
     p.people.forEach(function (person) {
       var k = normalize_(p.name) + '|||' + normalize_(person.name);
-      if (!(k in rowOf)) rowOf[k] = person.row;
       rateOf[person.row] = person.rate;
+      if (!(k in rowOf)) {
+        rowOf[k] = person.row;
+      } else if (person.rate != null && person.rate >= 0) {
+        var firstRate = rateOf[rowOf[k]];
+        if (firstRate == null || firstRate < 0) rowOf[k] = person.row;
+        else if (firstRate !== person.rate) ambiguousRates.add(k);
+      }
     });
   });
+  ambiguousRates.forEach(function (k) { rateOf[rowOf[k]] = null; });
   return { rowOf: rowOf, rateOf: rateOf };
 }
 
@@ -1558,7 +1803,9 @@ function resolveEntries_(entries, idx, join, rowOf) {
     var project = resolveProject_(idx, customerId, customerName);
     var sheetProject = (project && join.projectNameToSheet[normalize_(project)]) || '';
     var sheetPerson = join.personNameToSheet[normalize_(person.name)] || '';
-    var row = (sheetProject && sheetPerson)
+    var personMatch = idx.personByName[normalize_(person.name)];
+    var row = (sheetProject && sheetPerson && person.key &&
+      (!personMatch || (personMatch !== AMBIGUOUS && personMatch.key === person.key)))
       ? rowOf[normalize_(sheetProject) + '|||' + normalize_(sheetPerson)]
       : null;
     return {
@@ -1567,7 +1814,11 @@ function resolveEntries_(entries, idx, join, rowOf) {
       monthKey: txnDate.slice(0, 7),
       billable: billableClass_(ta.BillableStatus),
       person: person,
+      customerId: customerId,
       customer: customerName,
+      serviceItemId: ta.ServiceItemId || '',
+      serviceItem: ta.ServiceItem || '',
+      qbRate: ta.QuickBooksTimeRate,
       project: project,
       sheetProject: sheetProject,
       sheetPerson: sheetPerson,
@@ -1604,7 +1855,7 @@ function resolveEntries_(entries, idx, join, rowOf) {
  * Returns { added: [{project, person, row}], warnings: [] }. Row numbers are
  * final: blocks are processed top-down, so later inserts are always below.
  */
-function addMissingPeople_(sheet, layout, idx, join, grid, targets) {
+function addMissingPeople_(sheet, layout, idx, join, grid, targets, columns) {
   var out = { added: [], warnings: [] };
   if (!ADD_MISSING_PEOPLE || !grid.lastWritable) return out;
 
@@ -1653,7 +1904,8 @@ function addMissingPeople_(sheet, layout, idx, join, grid, targets) {
   }
 
   var width = sheet.getLastColumn();
-  var rollupWidth = COL_CONTRACT_VALUE - COL_COST_ROLLUP + 1;
+  var rollupFirst = COL_MONTH_FIRST + grid.months.length;
+  var rollupWidth = width - rollupFirst + 1;
   var done = {};
 
   layout.forEach(function (p) {
@@ -1663,9 +1915,9 @@ function addMissingPeople_(sheet, layout, idx, join, grid, targets) {
 
     var names = Object.keys(wanted[pk]).map(function (k) { return wanted[pk][k]; }).sort();
     var n = names.length;
-    var last = p.people[p.people.length - 1].row;
+    var last = p.people.length ? p.people[p.people.length - 1].row : p.headerRow;
     var header = shifted(p.headerRow);
-    var before = sheet.getRange(header, COL_COST_ROLLUP, 1, rollupWidth).getFormulas()[0];
+    var before = sheet.getRange(header, rollupFirst, 1, rollupWidth).getFormulas()[0];
 
     var first, template, templateIsHeader = false;
     if (last !== p.headerRow) {
@@ -1698,8 +1950,9 @@ function addMissingPeople_(sheet, layout, idx, join, grid, targets) {
         if (templateIsHeader) {
           // The project's first row was the only thing to copy: drop its
           // project-level formulas, which belong on that row alone.
-          sheet.getRange(r, COL_COST_ROLLUP, 1, rollupWidth).clearContent();
+          sheet.getRange(r, rollupFirst, 1, rollupWidth).clearContent();
         }
+        sheet.getRange(r, columns.rate).clearContent();
       }
     } catch (err) {
       out.warnings.push('Row(s) were added under "' + p.name + '" but the formulas could ' +
@@ -1711,7 +1964,7 @@ function addMissingPeople_(sheet, layout, idx, join, grid, targets) {
       out.added.push({ project: p.name, person: name, row: first + i });
     });
 
-    var after = sheet.getRange(header, COL_COST_ROLLUP, 1, rollupWidth).getFormulas()[0];
+    var after = sheet.getRange(header, rollupFirst, 1, rollupWidth).getFormulas()[0];
     var had = before.some(function (f) { return !!f; });
     var stretched = before.some(function (f, i) { return f !== after[i]; });
     if (had && !stretched) {
@@ -1739,7 +1992,7 @@ function clearConstants_(sheet, row, width) {
   if (runs.length) sheet.getRangeList(runs).clearContent();
 }
 
-function peopleAddedReport_(people, layout) {
+function peopleAddedReport_(people, layout, columns) {
   if (!people.added.length && !people.warnings.length) return '';
 
   var msg = '';
@@ -1752,7 +2005,7 @@ function peopleAddedReport_(people, layout) {
     });
     if (people.added.length > 15) msg += '- ... and ' + (people.added.length - 15) + ' more\n';
     if (people.added.some(function (a) { return !rateOf[a.row]; })) {
-      msg += 'Fill in Rate (column ' + colLetter_(COL_RATE) + ') on the rows marked "no Rate ' +
+      msg += 'Fill in Rate (column ' + colLetter_(columns.rate) + ') on the rows marked "no Rate ' +
         'yet" - until then their unbilled hours count as $0.\n';
     }
   }
@@ -1765,9 +2018,10 @@ function peopleAddedReport_(people, layout) {
 // ---------------------------------------------------------------------------
 
 /** A sheet cell holding a date, as "yyyy-MM-dd"; '' if it is not one. */
-function ymdOf_(v) {
+function ymdOf_(v, timezone) {
   if (v instanceof Date) {
     return isNaN(v.getTime()) ? ''
+      : timezone ? Utilities.formatDate(v, timezone, 'yyyy-MM-dd')
       : v.getFullYear() + '-' + pad2_(v.getMonth() + 1) + '-' + pad2_(v.getDate());
   }
   var s = String(v || '').trim();
@@ -1811,12 +2065,16 @@ function rollupStart_(name, startDate) {
   if (forced) {
     return /^\d{4}-\d{2}-\d{2}$/.test(forced)
       ? { from: forced, why: 'set in COST_ROLLUP_START' }
-      : { from: '', why: 'COST_ROLLUP_START says all' };
+      : { from: '', why: 'COST_ROLLUP_START says all', all: true };
   }
   var ymd = ymdOf_(startDate);
   return ymd
-    ? { from: ymd, why: 'Start Date, column ' + colLetter_(COL_START_DATE) }
-    : { from: '', why: 'no Start Date in column ' + colLetter_(COL_START_DATE) };
+    ? { from: ymd, why: 'project Start Date' }
+    : { from: '', why: 'QuickBooks job start when available, otherwise all matched history' };
+}
+
+function effectiveStart_(project, work) {
+  return project.from || (project.all ? '' : work.jobStart) || '';
 }
 
 /**
@@ -1875,7 +2133,7 @@ function rollupStart_(name, startDate) {
 function buildCostRollup_(layout, idx, join, targets) {
   var now = new Date();
   var out = {
-    skipped: false, capped: false, projects: {}, invoices: 0,
+    skipped: false, capped: false, projects: {}, invoices: 0, invoiceAudit: [],
     untagged: 0, untaggedByParent: {}, noBlock: 0, noDate: 0, unsplit: 0,
     tagConflicts: [], sharedJobs: [],
     thisMonth: monthStart_(now, 0).slice(0, 7),
@@ -1909,15 +2167,16 @@ function buildCostRollup_(layout, idx, join, targets) {
     if (!o[last] || date > o[last]) o[last] = date;
   }
 
-  /** Keys of every customer above this one: "A:B:C" -> [key("A"), key("A:B")]. */
-  function ancestors_(full) {
-    var parts = String(full || '').split(':');
-    var keys = [];
-    for (var i = 1; i < parts.length; i++) keys.push(normalize_(parts.slice(0, i).join(':')));
-    return keys;
-  }
-
   var rateOf = rowIndex_(layout).rateOf;
+  var startOf = Object.create(null);
+  layout.forEach(function (lp) {
+    var p = project_(lp.name);
+    var start = rollupStart_(lp.name, lp.startDate);
+    p.from = start.from;
+    p.why = start.why;
+    p.all = start.all;
+    startOf[lp.name] = start;
+  });
 
   // Hours logged at or beneath each customer, per project tag: what a split
   // invoice is shared out by. Hours marked Not Billable were never invoiced.
@@ -1926,9 +2185,15 @@ function buildCostRollup_(layout, idx, join, targets) {
   targets.forEach(function (t) {
     if (!t.txnDate || !(t.hours > 0)) return;
 
+    var work = workIdentity_(idx, t.customerId, t.customer);
+    t.work = work;
+    var from = t.sheetProject ? effectiveStart_(startOf[t.sheetProject], work) : '';
+    if ((from && t.txnDate < from) || t.txnDate > out.today) return;
+
     if (t.project && t.billable !== 'nonbillable') {
       var tagKey = normalize_(t.project);
-      ancestors_(t.customer).concat(normalize_(t.customer)).forEach(function (a) {
+      var path = work.path || t.customer;
+      customerAncestors_(path).concat(customerNameKey_(path)).forEach(function (a) {
         var byTag = hoursUnder[a] || (hoursUnder[a] = {});
         var h = byTag[tagKey] || (byTag[tagKey] = { all: 0, byMonth: {} });
         h.all += t.hours;
@@ -1951,39 +2216,29 @@ function buildCostRollup_(layout, idx, join, targets) {
     if (t.billable === 'unknown') { p.unknownHours += t.hours; return; }
     if (t.billable !== 'unbilled') return;
 
-    var rate = t.row ? (rateOf[t.row] || 0) : 0;
+    var rate = t.row ? rateOf[t.row] : null;
     p.unbilledHours += t.hours;
-    if (rate) p.unbilledDollars += t.hours * rate;
+    if (rate != null && rate >= 0) p.unbilledDollars += t.hours * rate;
     else p.unpricedHours += t.hours;   // no row under the project, or a blank Rate
-  });
-
-  layout.forEach(function (lp) {
-    var p = project_(lp.name);
-    var start = rollupStart_(lp.name, lp.startDate);
-    p.from = start.from;
-    p.why = start.why;
   });
 
   var invoices = qboQueryAll_('Invoice');
   // Empty means the agent has never sent invoices (pre-v1.4). Leave the
   // column as it is rather than write numbers that are missing their main part.
-  if (!invoices.length) { out.skipped = true; return out; }
-  out.capped = invoices.filter(function (v) { return v.Type === 'Invoice'; }).length >=
+  var paged = PropertiesService.getScriptProperties().getProperty('QBD_PAGED_INVOICES') === 'true';
+  if (!invoices.length && !paged) { out.skipped = true; return out; }
+  out.capped = !paged && invoices.filter(function (v) { return v.Type === 'Invoice'; }).length >=
     QBD_INVOICE_ROW_CAP;
 
   // The customer tree, as the tags see it: for each customer, the Project
   // tags on the rows beneath it, and whether anything beneath it is invoiced.
-  var tagsBelow = {};
-  idx.customers.forEach(function (c) {
-    var tag = String(c.Project || '').trim();
-    if (!tag) return;
-    ancestors_(c.FullyQualifiedName || c.DisplayName).forEach(function (a) {
-      (tagsBelow[a] || (tagsBelow[a] = {}))[normalize_(tag)] = tag;
-    });
-  });
+  var tagsBelow = idx.tagsBelow;
   var invoicedBelow = {};
   invoices.forEach(function (v) {
-    ancestors_(v.CustomerName).forEach(function (a) { invoicedBelow[a] = true; });
+    var current = findCustomer_(idx, v.CustomerId, v.CustomerName);
+    customerAncestors_((current && current.FullyQualifiedName) || v.CustomerName).forEach(function (a) {
+      invoicedBelow[a] = true;
+    });
   });
 
   var conflicts = {}, shared = {};
@@ -1992,14 +2247,16 @@ function buildCostRollup_(layout, idx, join, targets) {
    * Who an invoice is charged to: [{ tag, sheet, share }], shares summing to 1,
    * or [] when nothing says. `split` marks a job shared between projects.
    */
-  function owners_(v) {
-    var key = normalize_(v.CustomerName);
-    var own = resolveProject_(idx, v.CustomerId, v.CustomerName);
+  function owners_(v, work) {
+    var key = customerNameKey_(work.path);
+    var exact = findCustomer_(idx, v.CustomerId, v.CustomerName);
+    var own = exact && exact.Project;
     var below = tagsBelow[key] || {};
     var belowKeys = Object.keys(below).sort();
 
     if (!belowKeys.length || invoicedBelow[key]) {
-      return { split: false, list: own ? [{ tag: own, share: 1 }] : [] };
+      var tag = own || resolveProject_(idx, v.CustomerId, v.CustomerName);
+      return { split: false, list: tag ? [{ tag: tag, share: 1 }] : [] };
     }
 
     if (own && !below[normalize_(own)]) {
@@ -2019,11 +2276,10 @@ function buildCostRollup_(layout, idx, join, targets) {
     // started by the invoice date can have been billed on it.
     var live = belowKeys.filter(function (b) {
       var sheet = join.projectNameToSheet[b];
-      return !sheet || !project_(sheet).from || v.TxnDate >= project_(sheet).from;
+      return !sheet || v.TxnDate >= effectiveStart_(project_(sheet), work);
     });
     if (!live.length) {
-      return { split: true, early: true,
-        list: belowKeys.map(function (b) { return { tag: below[b], share: 1 }; }) };
+      return { split: true, early: true, list: [] };
     }
 
     var under = hoursUnder[key] || {};
@@ -2046,19 +2302,39 @@ function buildCostRollup_(layout, idx, join, targets) {
   }
 
   invoices.forEach(function (v) {
-    if (!v.TxnDate) { out.noDate += v.Amount; return; }
+    var work = workIdentity_(idx, v.CustomerId, v.CustomerName);
+    var auditAmount = v.Amount;
+    function audit_(project, amount, start, status) {
+      out.invoiceAudit.push([project, work.jobNumber, work.jobName, work.jobId, work.path,
+        v.TxnDate, v.Type, v.RefNumber, v.Id, auditAmount, amount, start, status]);
+      auditAmount = '';
+    }
+    if (!v.TxnDate || v.TxnDate > out.today) {
+      if (!v.TxnDate) out.noDate += v.Amount;
+      audit_('', '', '', v.TxnDate ? 'After report date' : 'Missing transaction date');
+      return;
+    }
     out.invoices++;
 
     var name = v.CustomerName || '(no customer)';
-    var who = owners_(v);
+    var who = owners_(v, work);
     if (!who.list.length) {
-      if (who.split) { out.unsplit += v.Amount; return; }
+      if (who.early) {
+        audit_('', '', '', 'Before all mapped project starts');
+        return;
+      }
+      if (who.split) {
+        out.unsplit += v.Amount;
+        audit_('', '', '', 'Shared job without allocation hours');
+        return;
+      }
       // By top-level parent, as checkProjectTags does: invoices are often
       // raised on a parent job while time sits on its sub-jobs, so the parent
       // is the thing that needs a tag.
       var top = String(name).split(':')[0].trim();
       out.untaggedByParent[top] = (out.untaggedByParent[top] || 0) + v.Amount;
       out.untagged += v.Amount;
+      audit_('', '', '', 'Unmapped Customer:Job');
       return;
     }
 
@@ -2071,14 +2347,23 @@ function buildCostRollup_(layout, idx, join, targets) {
       job.count++;
     }
 
-    who.list.forEach(function (o) {
-      var amount = v.Amount * o.share;
+    var remainingCents = Math.round(v.Amount * 100);
+    who.list.forEach(function (o, i) {
+      var cents = i === who.list.length - 1 ? remainingCents :
+        Math.sign(remainingCents) * Math.min(Math.abs(remainingCents), Math.round(Math.abs(v.Amount) * o.share * 100));
+      remainingCents -= cents;
+      var amount = cents / 100;
       if (job) job.to[o.tag] = (job.to[o.tag] || 0) + amount;
 
       var sheetProject = join.projectNameToSheet[normalize_(o.tag)];
-      if (!sheetProject) { if (!who.early) out.noBlock += amount; return; }
+      if (!sheetProject) {
+        out.noBlock += amount;
+        audit_(o.tag, '', '', 'Project tag has no sheet block');
+        return;
+      }
 
       var p = project_(sheetProject);
+      var start = effectiveStart_(p, work);
       var c = customer_(p, name);
       if (who.split) {
         partners.forEach(function (t) {
@@ -2086,11 +2371,12 @@ function buildCostRollup_(layout, idx, join, targets) {
         });
       }
 
-      if (who.early || (p.from && v.TxnDate < p.from)) {
+      if (start && v.TxnDate < start) {
         p.excluded += amount; p.excludedCount++;
         c.excluded += amount; c.excludedCount++;
         span_(p, 'exclFirst', 'exclLast', v.TxnDate);
         span_(c, 'exclFirst', 'exclLast', v.TxnDate);
+        audit_(sheetProject, '', start, 'Before project start');
         return;
       }
       p.invoiced += amount; p.invoiceCount++;
@@ -2099,6 +2385,7 @@ function buildCostRollup_(layout, idx, join, targets) {
       span_(c, 'first', 'last', v.TxnDate);
       if (who.split) { p.shared += amount; c.of += v.Amount; }
       p.counted.push({ invoice: v, amount: amount });
+      audit_(sheetProject, round2_(amount), start, who.split ? 'Allocated by hours' : 'Included');
     });
   });
 
@@ -2111,6 +2398,139 @@ function buildCostRollup_(layout, idx, join, targets) {
   Object.keys(shared).forEach(function (key) { out.sharedJobs.push(shared[key]); });
 
   return out;
+}
+
+function buildProjectReports_(layout, idx, join, targets, roll, directCosts, timeFrom) {
+  var labor = new Map();
+  var expenseRows = [];
+  var totals = Object.create(null);
+  var rates = rowIndex_(layout).rateOf;
+  var unassignedExpenses = 0;
+  layout.forEach(function (p) {
+    totals[p.name] = { hours: 0, estimate: 0, pricedHours: 0, unpricedHours: 0,
+      direct: 0, reimbursements: 0 };
+  });
+
+  targets.forEach(function (t) {
+    if (!t.txnDate || t.txnDate > roll.today || !t.hours) return;
+    var work = t.work || workIdentity_(idx, t.customerId, t.customer);
+    var p = roll.projects[t.sheetProject];
+    if (p && t.txnDate < effectiveStart_(p, work)) return;
+    if (!p) return; // Unmapped and indirect hours are already shown in Refresh Hours.
+    var rate = t.row ? rates[t.row] : null;
+    var hasRate = rate != null && rate >= 0;
+    var key = JSON.stringify([t.sheetProject, work.path || work.customerId,
+      t.person.key || t.person.id || t.person.name, t.serviceItemId || t.serviceItem, t.qbRate]);
+    var item = labor.get(key);
+    if (!item) {
+      item = { project: t.sheetProject, work: work, person: t.person, serviceItem: t.serviceItem,
+        rate: hasRate ? rate : '', qbRate: t.qbRate, hours: 0, first: t.txnDate, last: t.txnDate };
+      labor.set(key, item);
+    }
+    item.hours += t.hours;
+    if (t.txnDate < item.first) item.first = t.txnDate;
+    if (t.txnDate > item.last) item.last = t.txnDate;
+
+    var summary = totals[t.sheetProject];
+    summary.hours += t.hours;
+    if (hasRate) {
+      summary.pricedHours += t.hours;
+      summary.estimate += t.hours * rate;
+    } else summary.unpricedHours += t.hours;
+  });
+
+  (directCosts || []).forEach(function (line) {
+    var work = workIdentity_(idx, line.CustomerId, line.CustomerName);
+    var exact = findCustomer_(idx, line.CustomerId, line.CustomerName);
+    var descendants = idx.tagsBelow[customerNameKey_(work.path)] || {};
+    var descendantTags = Object.keys(descendants);
+    // A purchase line on a shared parent job has no reliable task split.
+    var shared = descendantTags.length > 1;
+    var tag = shared ? '' : ((descendantTags.length === 1 && descendants[descendantTags[0]]) ||
+      (exact && exact.Project) ||
+      resolveProject_(idx, line.CustomerId, line.CustomerName));
+    var project = join.projectNameToSheet[normalize_(tag)] || '';
+    var p = roll.projects[project];
+    var from = p ? effectiveStart_(p, work) : '';
+    var fx = line.ExchangeRate;
+    var amount = line.Amount == null ? '' : (fx != null && fx > 0)
+      ? round2_(line.Amount * fx) : (!line.Currency ? line.Amount : '');
+    var status = 'Included';
+    if (!line.TxnDate) status = 'Missing transaction date';
+    else if (line.TxnDate > roll.today) status = 'After report date';
+    else if (shared) status = 'Shared job without a task on the line';
+    else if (!work.path) status = 'Missing Customer:Job on line';
+    else if (!project) status = tag ? 'Project tag has no sheet block' : 'Unmapped Customer:Job';
+    else if (from && line.TxnDate < from) status = 'Before project start';
+    else if (amount === '') status = 'Missing amount or exchange rate';
+    if (status === 'Included') {
+      totals[project].direct += amount;
+      if (line.Category === 'Employee reimbursement') totals[project].reimbursements += amount;
+    } else if (status !== 'Before project start' && status !== 'After report date') {
+      unassignedExpenses++;
+    }
+    expenseRows.push([project, work.jobNumber, work.jobName, work.jobId, work.taskNumber,
+      work.path, line.TxnDate, line.Type, line.RefNumber, line.Payee, line.APAccount,
+      line.ExpenseAccount, line.Item, line.Category, line.BillableStatus, line.Amount == null ? '' : line.Amount,
+      line.Currency, amount, from, status, line.Id]);
+  });
+
+  var laborRows = Array.from(labor.values()).map(function (item) {
+    var w = item.work, person = item.person, priced = item.rate !== '';
+    return [item.project, w.jobNumber, w.jobName, w.jobId, w.taskNumber, w.taskName,
+      w.path, w.customerId, person.name, person.type, person.id, item.serviceItem,
+      item.first, item.last, round2_(item.hours), item.rate,
+      priced ? round2_(item.hours * item.rate) : '', priced ? 0 : round2_(item.hours),
+      item.qbRate == null ? '' : item.qbRate];
+  });
+  laborRows.sort(function (a, b) {
+    return a[0].localeCompare(b[0]) || a[2].localeCompare(b[2]) ||
+      a[6].localeCompare(b[6], undefined, { numeric: true }) || a[8].localeCompare(b[8]);
+  });
+  var budgetRows = layout.map(function (p) {
+    var d = roll.projects[p.name], t = totals[p.name];
+    var budget = numericCell_(p.directBudget);
+    return [p.name, d.from, timeFrom, round2_(t.hours), round2_(t.unpricedHours),
+      t.pricedHours ? round2_(t.estimate) : '', directCosts ? round2_(t.direct) : '',
+      directCosts ? round2_(t.reimbursements) : '', budget == null ? '' : budget,
+      roll.skipped ? '' : round2_(d.invoiced), d.invFirst, d.invLast, d.invoiceCount];
+  });
+  return { labor: laborRows, expenses: expenseRows, budget: budgetRows,
+    unassignedExpenses: unassignedExpenses };
+}
+
+function writeProjectReports_(ss, layout, idx, join, targets, roll) {
+  var hasCosts = !!ss.getSheetByName(QBD_DIRECT_COSTS_SHEET);
+  var timeFrom = PropertiesService.getScriptProperties().getProperty('QBD_TIME_FROM') || '';
+  var data = buildProjectReports_(layout, idx, join, targets, roll,
+    hasCosts ? qbdRead_('DirectCost') : null, timeFrom);
+  writeQbdSheet_(ss, QBD_TASK_LABOR_SHEET,
+    ['Project', 'Job Number', 'QuickBooks Job', 'Job ID', 'Task Number', 'Task',
+      'Customer:Job', 'Customer ID', 'Person', 'Person Type', 'Person ID', 'Service Item',
+      'First Work Date', 'Last Work Date', 'Hours', 'Sheet Rate ($/hr)', 'Labor Estimate',
+      'Unpriced Hours', 'QuickBooks Time Rate (Reference)'], data.labor);
+  writeQbdSheet_(ss, QBD_PROJECT_BUDGET_SHEET,
+    ['Project', 'Project Start', 'Time Pull From', 'Hours', 'Unpriced Hours', 'Labor Estimate',
+      'Booked Direct Costs (Home Currency)', 'Of Which Employee Reimbursements',
+      'Direct Cost Budget (As Entered)', 'Net Invoiced', 'First Invoice', 'Last Invoice',
+      'Included Invoice and Credit Rows'], data.budget);
+  if (!roll.skipped) {
+    writeQbdSheet_(ss, QBD_PROJECT_INVOICES_SHEET,
+      ['Project', 'Job Number', 'QuickBooks Job', 'Job ID', 'Customer:Job', 'TxnDate',
+        'Type', 'Reference Number', 'Txn ID', 'Source Amount', 'Included Amount',
+        'Applied Start Date', 'Status'], roll.invoiceAudit);
+  }
+  if (hasCosts) {
+    writeQbdSheet_(ss, QBD_PROJECT_EXPENSES_SHEET,
+      ['Project', 'Job Number', 'QuickBooks Job', 'Job ID', 'Task Number', 'Customer:Job',
+        'TxnDate', 'Type', 'Reference Number', 'Payee', 'A/P Account', 'Expense Account',
+        'Item', 'Category', 'Billable Status', 'Source Amount', 'Source Currency',
+        'Home Currency Amount', 'Applied Start Date', 'Status', 'Source Line ID'], data.expenses);
+  }
+  return 'Project detail: ' + data.labor.length + ' task/person/rate rows in "' +
+    QBD_TASK_LABOR_SHEET + '". ' + (hasCosts
+      ? data.unassignedExpenses + ' cost lines need review in "' + QBD_PROJECT_EXPENSES_SHEET + '".'
+      : 'Direct cost data will appear after the updated agent completes its first pull.');
 }
 
 /** The breakdown behind one project's cost rollup, as lines of text. */
@@ -2206,7 +2626,7 @@ function cellNote_(d) {
  * with a short billing summary as a note on the cell (see cellNote_).
  * A cell there holding a formula is left alone and reported, not overwritten.
  */
-function writeCostRollup_(sheet, layout, roll) {
+function writeCostRollup_(sheet, layout, roll, columns) {
   var out = {
     total: 0, invoiced: 0, unbilled: 0, unbilledHours: 0, projects: 0,
     formulaCells: [], unpriced: [], unknown: [], excluded: [], noStart: []
@@ -2215,7 +2635,7 @@ function writeCostRollup_(sheet, layout, roll) {
 
   // The column used to hold prior years only. Rename the header to match, but
   // only if it still carries the old name - a header someone chose is theirs.
-  var head = sheet.getRange(SOURCE_HEADER_ROW, COL_COST_ROLLUP);
+  var head = sheet.getRange(SOURCE_HEADER_ROW, columns.billing);
   if (!head.getFormula() &&
       /^previous years cost rollup$/i.test(String(head.getValue()).trim())) {
     head.setValue('Total cost rollup');
@@ -2225,7 +2645,7 @@ function writeCostRollup_(sheet, layout, roll) {
   var headerRows = layout.map(function (p) { return p.headerRow; });
   var firstRow = Math.min.apply(null, headerRows);
   var lastRow = Math.max.apply(null, headerRows);
-  var formulas = sheet.getRange(firstRow, COL_COST_ROLLUP, lastRow - firstRow + 1, 1)
+  var formulas = sheet.getRange(firstRow, columns.billing, lastRow - firstRow + 1, 1)
     .getFormulas();
 
   // Per-cell writes, not one setValues over the span: the span also covers
@@ -2233,12 +2653,12 @@ function writeCostRollup_(sheet, layout, roll) {
   // formula sitting in them. There are only a few dozen projects.
   layout.forEach(function (p) {
     if (formulas[p.headerRow - firstRow][0]) {
-      out.formulaCells.push(colLetter_(COL_COST_ROLLUP) + p.headerRow + ' (' + p.name + ')');
+      out.formulaCells.push(colLetter_(columns.billing) + p.headerRow + ' (' + p.name + ')');
       return;
     }
     var d = roll.projects[p.name];
     var amount = round2_(d.invoiced + d.unbilledDollars);
-    sheet.getRange(p.headerRow, COL_COST_ROLLUP)
+    sheet.getRange(p.headerRow, columns.billing)
       .setValue(amount)
       .setNote(cellNote_(d));
 
@@ -2261,8 +2681,8 @@ function writeCostRollup_(sheet, layout, roll) {
   return out;
 }
 
-function costRollupReport_(roll, cost) {
-  var col = 'Column ' + colLetter_(COL_COST_ROLLUP);
+function costRollupReport_(roll, cost, columns) {
+  var col = 'Column ' + colLetter_(columns.billing);
   if (roll.skipped) {
     return col + ' (total cost to date) NOT updated: "' + QBD_INVOICES_SHEET +
       '" is empty. The local agent must be v1.4 or later to send invoices - update ' +
@@ -2312,15 +2732,15 @@ function costRollupReport_(roll, cost) {
           x.first + ' to ' + x.last + ' (start ' + x.from + ')';
       }) +
       '    If one of these does belong to the project, correct its Start Date in column ' +
-      colLetter_(COL_START_DATE) + '.\n';
+      colLetter_(columns.start) + '.\n';
   }
   if (cost.noStart.length) {
-    msg += '  No Start Date in column ' + colLetter_(COL_START_DATE) + ', so every invoice ' +
-      'ever raised on their jobs is counted: ' + cost.noStart.join(', ') + '.\n';
+    msg += '  No project Start Date in column ' + colLetter_(columns.start) +
+      '. Using the job start when available: ' + cost.noStart.join(', ') + '.\n';
   }
   if (cost.unpriced.length) {
     msg += '  Billable hours not yet invoiced that have no Rate in column ' +
-      colLetter_(COL_RATE) + ' - counted as $0:\n' +
+      colLetter_(columns.rate) + ' - excluded from the dollar estimate:\n' +
       top_(cost.unpriced, function (x) { return x.hours; }, function (x) {
         return x.name + ': ' + round2_(x.hours) + ' hrs';
       });
@@ -2351,9 +2771,7 @@ function costRollupReport_(roll, cost) {
   }
   if (roll.capped) {
     msg += '  WARNING: "' + QBD_INVOICES_SHEET + '" has ' + QBD_INVOICE_ROW_CAP + '+ rows, ' +
-      'the agent\'s MaxReturned cap. QuickBooks may have cut the list short, which would ' +
-      'understate ' + col + '. Raise MAX_RETURNED.Invoice in server1.3.js and ' +
-      'QBD_INVOICE_ROW_CAP here, then sync again.\n';
+      'the old agent\'s limit. The current agent reads all invoice pages. Update the agent and sync again.\n';
   }
   return msg;
 }
@@ -2371,13 +2789,14 @@ function costRollupReport_(roll, cost) {
 function explainCostRollup() {
   var ss = SpreadsheetApp.getActive();
   var ui = SpreadsheetApp.getUi();
-  var layout = readCurrentLayout_();
+  var idx = buildQboIndexes_();
+  var layout = readCurrentLayout_(null, null, idx.projectsTagged);
 
   var block = null;
   if (ss.getActiveSheet().getName() === SOURCE_SHEET) {
     var row = ss.getActiveCell().getRow();
     layout.forEach(function (p) { if (p.headerRow <= row) block = p; });
-    if (block && row > Math.max(block.headerRow, block.people[block.people.length - 1].row)) {
+    if (block && block.people.length && row > block.people[block.people.length - 1].row) {
       block = null;
     }
   }
@@ -2387,7 +2806,6 @@ function explainCostRollup() {
     return;
   }
 
-  var idx = buildQboIndexes_();
   var join = buildJoin_(idx, layout);
   var targets = resolveEntries_(qboQueryAll_('TimeActivity'), idx, join, rowIndex_(layout).rowOf);
   var roll = buildCostRollup_(layout, idx, join, targets);
@@ -2440,43 +2858,43 @@ function explainCostRollup() {
  * would be a negative number that looks like an overrun), and a cell that
  * already holds some other formula.
  */
-function writeFundsRemaining_(sheet, layout, roll) {
+function writeFundsRemaining_(sheet, layout, roll, columns) {
   var out = { off: !WRITE_FUNDS_REMAINING, written: 0, noContract: [], kept: [] };
   if (out.off || roll.skipped) { out.off = true; return out; }
 
   var headerRows = layout.map(function (p) { return p.headerRow; });
   var firstRow = Math.min.apply(null, headerRows);
   var lastRow = Math.max.apply(null, headerRows);
-  var formulas = sheet.getRange(firstRow, COL_FUNDS_REMAINING, lastRow - firstRow + 1, 1)
+  var formulas = sheet.getRange(firstRow, columns.remaining, lastRow - firstRow + 1, 1)
     .getFormulas();
 
   layout.forEach(function (p) {
-    var want = '=' + colLetter_(COL_CONTRACT_VALUE) + p.headerRow + '-' +
-      colLetter_(COL_COST_ROLLUP) + p.headerRow;
+    var want = '=' + colLetter_(columns.contract) + p.headerRow + '-' +
+      colLetter_(columns.billing) + p.headerRow;
     var existing = formulas[p.headerRow - firstRow][0];
     if (existing) {
       if (existing.replace(/[\s$]/g, '').toUpperCase() === want) out.written++;
-      else out.kept.push(colLetter_(COL_FUNDS_REMAINING) + p.headerRow + ' (' + p.name + ')');
+      else out.kept.push(colLetter_(columns.remaining) + p.headerRow + ' (' + p.name + ')');
       return;
     }
     if (typeof p.contractValue !== 'number' || !(p.contractValue > 0)) {
       out.noContract.push(p.name);
       return;
     }
-    sheet.getRange(p.headerRow, COL_FUNDS_REMAINING).setFormula(want);
+    sheet.getRange(p.headerRow, columns.remaining).setFormula(want);
     out.written++;
   });
 
   return out;
 }
 
-function fundsRemainingReport_(funds) {
+function fundsRemainingReport_(funds, columns) {
   if (funds.off) return '';
-  var col = 'Column ' + colLetter_(COL_FUNDS_REMAINING);
-  var msg = col + ' (funds remaining) = Contract Value - ' + colLetter_(COL_COST_ROLLUP) +
+  var col = 'Column ' + colLetter_(columns.remaining);
+  var msg = col + ' (funds remaining) = Contract Value - ' + colLetter_(columns.billing) +
     ' on ' + funds.written + ' project(s).\n';
   if (funds.noContract.length) {
-    msg += '  No numeric Contract Value in column ' + colLetter_(COL_CONTRACT_VALUE) +
+    msg += '  No numeric Contract Value in column ' + colLetter_(columns.contract) +
       ', so left as is: ' + funds.noContract.slice(0, 8).join(', ') +
       (funds.noContract.length > 8 ? ', and ' + (funds.noContract.length - 8) + ' more' : '') + '.\n';
   }

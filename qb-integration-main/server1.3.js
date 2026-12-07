@@ -36,9 +36,7 @@
  *                       sheet. GRID_YEARS was raised to 6 alongside this
  *                       default, and the live "test_current" sheet's header
  *                       formulas and post-grid columns have been widened to
- *                       match. Also not so wide that the row count exceeds
- *                       MAX_RETURNED.TimeTracking below, which qbXML
- *                       truncates silently - see that constant)
+ *                       match. The task report can show time before the grid.
  *   QBXML_VERSION     - qbXML schema version to request (default "13.0";
  *                       first real run may need to bump this to match the
  *                       installed QuickBooks Desktop/QBWC version)
@@ -57,6 +55,9 @@
  * dollars actually billed to each project in prior years. Needs Code1.6.gs
  * v3.1+ deployed; an older doPost ignores the extra key. File name kept as
  * server1.3.js so the launcher needs no change.
+ *
+ * v1.5 - Paged job, time, billing, and purchase queries. Apps Script v3.7
+ * acknowledges direct-cost rows with the completed push.
  */
 'use strict';
 
@@ -64,7 +65,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { XMLParser } = require('fast-xml-parser');
 
-const AGENT_VERSION = '1.4';
+const AGENT_VERSION = '1.5';
 const PORT = Number(process.env.QBWC_PORT || 8090);
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL;
 const PUSH_SECRET = process.env.QBD_PUSH_SECRET;
@@ -117,90 +118,51 @@ function qbxmlEnvelope_(body) {
     '<QBXML><QBXMLMsgsRq onError="continueOnError">' + body + '</QBXMLMsgsRq></QBXML>';
 }
 
-// Order matters: Employee and Vendor must be pulled before TimeTracking, so
-// the ListID -> type lookup exists by the time TimeTracking rows are parsed.
-// Invoice and CreditMemo depend on nothing and go last.
-const REQUEST_STEPS = ['Customer', 'Employee', 'Vendor', 'TimeTracking', 'Invoice', 'CreditMemo'];
+const DIRECT_COST_STEPS = ['Bill', 'VendorCredit', 'Check', 'CreditCardCharge', 'CreditCardCredit'];
+// Resolve inactive people before their historical time. Bills are counted when
+// incurred. BillPayment queries would count the same costs again.
+const REQUEST_STEPS = ['Customer', 'Employee', 'Vendor', 'Account', 'TimeTracking', 'Invoice', 'CreditMemo',
+  ...DIRECT_COST_STEPS];
+const INVOICE_STEPS = ['Invoice', 'CreditMemo'];
+const INVOICE_FIELDS = ['TxnID', 'TxnDate', 'RefNumber', 'CustomerRef', 'Subtotal'];
+const CUSTOMER_FIELDS = ['ListID', 'Name', 'FullName', 'ParentRef', 'JobStartDate', 'DataExtRet'];
+const NON_ITERATED_STEPS = ['Employee', 'Account'];
+const NON_COST_ACCOUNTS = new Set(['AccountsPayable', 'AccountsReceivable', 'Bank',
+  'CreditCard', 'Equity', 'Income', 'OtherIncome', 'NonPosting',
+  'LongTermLiability', 'OtherCurrentLiability']);
 
-// These caps are not paginated - qbXML returns at most MaxReturned rows and
-// says nothing about what it dropped. Named here (rather than inlined in the
-// request strings) so parseResponse_ can compare the row count it actually
-// parsed against the cap and warn when a query came back exactly full, which
-// is the only signal available that data was silently truncated.
-//
-// TimeTracking was 10000, which at ConSysTec's measured rate of ~530 entries a
-// month is only ~19 months of headroom. That was fine while this data only fed
-// a 12-month grid, but the Sheet's month grid now totals multiple years, so
-// the window wants to be years wide and the cap became the binding constraint.
-// YEARS_BACK=5 reaches ~5.7 years back (to 1 Jan five years ago, plus this
-// year to date) - roughly 36000 entries, so 50000 leaves real room (~8 years
-// is the new ceiling). Keep QBD_TIME_ROW_CAP in Code1.6.gs equal to this
-// number: the Sheet re-checks it at read time and warns in the Refresh Hours
-// alert, because a console warning nobody reads is not a safeguard.
-const MAX_RETURNED = {
-  // Raised from 1000 in v1.4, since inactive customers now come too.
-  Customer: 5000,
-  Employee: 1000,
-  Vendor: 1000,
-  TimeTracking: 50000,
-  // Every invoice ever, since column BX wants all prior years. Keep
-  // QBD_INVOICE_ROW_CAP in Code1.6.gs equal to the Invoice number.
-  Invoice: 20000,
-  CreditMemo: 5000
-};
-
-// Only the fields the Sheet uses. Without this an InvoiceRet carries both
-// addresses, terms, memo, etc., and thousands of them make a needlessly large
-// response for QBWC to hand over.
-const TXN_RET_ELEMENTS = ['TxnID', 'TxnDate', 'RefNumber', 'CustomerRef', 'Subtotal']
-  .map(function (e) { return '<IncludeRetElement>' + e + '</IncludeRetElement>'; }).join('');
-
-function buildRequest_(step) {
-  if (step === 'Customer') {
-    // ActiveStatus defaults to ActiveOnly. Finished jobs are usually made
-    // inactive, and their old invoices (column BX) and time could then never
-    // be tagged, because the customer would not exist on "QBD Customers".
-    // Must sit right after MaxReturned - qbXML enforces element order.
-    return qbxmlEnvelope_('<CustomerQueryRq requestID="1"><MaxReturned>' +
-      MAX_RETURNED.Customer + '</MaxReturned><ActiveStatus>All</ActiveStatus></CustomerQueryRq>');
+function buildRequest_(step, session) {
+  const tag = step + 'QueryRq';
+  const requestId = REQUEST_STEPS.indexOf(step) + 1;
+  const iteratorId = session.iteratorId;
+  const iterator = NON_ITERATED_STEPS.includes(step) ? '' : iteratorId
+    ? ' iterator="Continue" iteratorID="' + xmlEscape_(iteratorId) + '"'
+    : ' iterator="Start"';
+  const listQuery = ['Customer', 'Employee', 'Vendor', 'Account'].includes(step);
+  const directCost = DIRECT_COST_STEPS.includes(step);
+  const fields = step === 'Customer' ? CUSTOMER_FIELDS
+    : step === 'Account' ? ['ListID', 'FullName', 'AccountType'] : listQuery ? ['ListID', 'Name']
+    : INVOICE_STEPS.includes(step) ? INVOICE_FIELDS : [];
+  let query = '<MaxReturned>' + (directCost ? 500 : 2000) + '</MaxReturned>';
+  if (!iteratorId && listQuery) query += '<ActiveStatus>All</ActiveStatus>';
+  if (!iteratorId && step === 'TimeTracking') {
+    query += '<TxnDateRangeFilter><FromTxnDate>' + session.timeFrom +
+      '</FromTxnDate></TxnDateRangeFilter>';
   }
-  if (step === 'Employee') {
-    return qbxmlEnvelope_('<EmployeeQueryRq requestID="2"><MaxReturned>' +
-      MAX_RETURNED.Employee + '</MaxReturned></EmployeeQueryRq>');
-  }
-  if (step === 'Vendor') {
-    return qbxmlEnvelope_('<VendorQueryRq requestID="3"><MaxReturned>' +
-      MAX_RETURNED.Vendor + '</MaxReturned></VendorQueryRq>');
-  }
-  if (step === 'TimeTracking') {
-    // qbXML enforces element order per the schema sequence; MaxReturned must
-    // come before the ModifiedDateRangeFilter/TxnDateRangeFilter choice, or
-    // QuickBooks rejects the whole request as a stream parse error (0x80040400)
-    // rather than a field-level validation error.
-    return qbxmlEnvelope_(
-      '<TimeTrackingQueryRq requestID="4">' +
-      '<MaxReturned>' + MAX_RETURNED.TimeTracking + '</MaxReturned>' +
-      '<TxnDateRangeFilter><FromTxnDate>' + fromDate_() + '</FromTxnDate></TxnDateRangeFilter>' +
-      '</TimeTrackingQueryRq>');
-  }
-  if (step === 'Invoice' || step === 'CreditMemo') {
-    // Same schema-order rule: MaxReturned first, IncludeRetElement near the
-    // end. No date filter - "all previous years" means all of them.
-    const tag = step + 'QueryRq';
-    return qbxmlEnvelope_(
-      '<' + tag + ' requestID="' + (step === 'Invoice' ? 5 : 6) + '">' +
-      '<MaxReturned>' + MAX_RETURNED[step] + '</MaxReturned>' +
-      TXN_RET_ELEMENTS +
-      '</' + tag + '>');
-  }
-  throw new Error('unknown step ' + step);
+  if (directCost) query += '<IncludeLineItems>true</IncludeLineItems>';
+  query += fields.map(e => '<IncludeRetElement>' + e + '</IncludeRetElement>').join('');
+  if (step === 'Customer') query += '<OwnerID>0</OwnerID>';
+  return qbxmlEnvelope_('<' + tag + ' requestID="' + requestId + '"' + iterator + '>' +
+    query + '</' + tag + '>');
 }
 
 // ---------------------------------------------------------------------------
 // qbXML response parsing -> the same shapes Code.gs's qbdRead_ expects
 // ---------------------------------------------------------------------------
 
-const qbxmlParser = new XMLParser({ ignoreAttributes: true, trimValues: true });
+const qbxmlParser = new XMLParser({
+  ignoreAttributes: false, parseTagValue: false, trimValues: true
+});
 
 function asArray_(v) {
   return v == null ? [] : (Array.isArray(v) ? v : [v]);
@@ -215,70 +177,108 @@ function parseDuration_(d) {
   return { hours: hours, minutes: minutes };
 }
 
-/**
- * qbXML silently returns at most MaxReturned rows with no indication that it
- * dropped any. A count that lands exactly on the cap is therefore the only
- * available evidence of truncation - and truncation here means hours that
- * exist in QuickBooks quietly go missing from the report, which SETUP.md
- * rightly calls worse than no sync at all.
- */
-function checkTruncation_(step, count) {
-  const cap = MAX_RETURNED[step];
-  if (!cap || count < cap) return;
-  banner_('POSSIBLE TRUNCATION: ' + step + ' returned exactly ' + count + ' rows', [
-    'MaxReturned for ' + step + ' is ' + cap + ', and QuickBooks returned exactly that',
-    'many. qbXML gives no "there were more" flag, so this may be a full result',
-    'set that happens to hit the cap - or it may be silently cut short.',
-    '',
-    'If it is cut short, hours are missing from the report with no other symptom.',
-    'Raise MAX_RETURNED.' + step + ' in this file and re-run to check: if the count',
-    'goes up, you were being truncated.'
-  ]);
+function refId_(ref) {
+  return String(ref && ref.ListID || '');
+}
+
+function refName_(ref) {
+  return String(ref && ref.FullName || '');
+}
+
+function customNumber_(record, field) {
+  const wanted = field.toLowerCase();
+  const entry = asArray_(record.DataExtRet).find(e =>
+    String(e.DataExtName || '').trim().toLowerCase() === wanted);
+  return String(entry && entry.DataExtValue || '');
+}
+
+function parseDirectCosts_(step, record, session) {
+  const payee = record.VendorRef || record.PayeeEntityRef;
+  const apName = refName_(record.APAccountRef);
+  const payeeName = refName_(payee);
+  const isPayable = step === 'Bill' || step === 'VendorCredit';
+  const isReimbursement = /reimburs/i.test(apName);
+  const sign = (step === 'VendorCredit' || step === 'CreditCardCredit') ? -1 : 1;
+  const lines = asArray_(record.ExpenseLineRet).concat(asArray_(record.ItemLineRet),
+    asArray_(record.ItemGroupLineRet).flatMap(group => asArray_(group.ItemLineRet)));
+  lines.forEach(function (line) {
+    const amount = Number(line.Amount);
+    if (line.Amount == null || !Number.isFinite(amount)) return;
+    const customer = line.CustomerRef;
+    const accountType = session.accountTypes.get(refId_(line.AccountRef)) ||
+      session.accountTypes.get(refName_(line.AccountRef).toLowerCase());
+    if (NON_COST_ACCOUNTS.has(accountType)) return;
+    if (!refId_(customer) && !refName_(customer) &&
+        !isPayable && !/\beconolite\b/i.test(payeeName)) return;
+    const id = step + ':' + record.TxnID + ':' + line.TxnLineID;
+    if (!record.TxnID || !line.TxnLineID) throw new Error(step + ' line is missing a transaction ID');
+    session.directCosts.set(id, {
+      Id: id, Type: step, TxnId: record.TxnID, LineId: line.TxnLineID,
+      TxnDate: record.TxnDate || '', RefNumber: record.RefNumber || '',
+      CustomerId: refId_(customer), CustomerName: refName_(customer),
+      Payee: payeeName, PayeeId: refId_(payee),
+      APAccount: apName, APAccountId: refId_(record.APAccountRef),
+      ExpenseAccount: refName_(line.AccountRef), ExpenseAccountId: refId_(line.AccountRef),
+      Item: refName_(line.ItemRef), ItemId: refId_(line.ItemRef),
+      BillableStatus: line.BillableStatus || '',
+      Category: isReimbursement ? 'Employee reimbursement' : isPayable ? 'Vendor payable' : 'Direct purchase',
+      Amount: sign * amount, Currency: refName_(record.CurrencyRef),
+      ExchangeRate: record.ExchangeRate == null ? null : Number(record.ExchangeRate)
+    });
+  });
 }
 
 function parseResponse_(step, xml, session) {
   const doc = qbxmlParser.parse(xml);
   const msgsRs = doc && doc.QBXML && doc.QBXML.QBXMLMsgsRs;
-  if (!msgsRs) {
-    log('WARN: no QBXMLMsgsRs in response for', step, '\n', xml);
-    return;
+  const rs = msgsRs && msgsRs[step + 'QueryRs'];
+  const status = rs && rs['@_statusCode'];
+  if (status !== '0' && status !== '1') {
+    throw new Error(step + ' query failed: ' + (rs
+      ? status + ' ' + (rs['@_statusMessage'] || '') : 'missing qbXML response'));
   }
+  const rets = asArray_(rs[step + 'Ret']);
+  const remaining = rs['@_iteratorRemainingCount'];
+  if (!NON_ITERATED_STEPS.includes(step)) {
+    const count = Number(remaining);
+    if ((remaining == null && (session.iteratorId || rets.length)) ||
+        (remaining != null && (!Number.isSafeInteger(count) || count < 0 ||
+        (count > 0 && (!rs['@_iteratorID'] || !rets.length))))) {
+      throw new Error(step + ' query returned invalid iterator state');
+    }
+    session.iteratorId = count > 0 ? rs['@_iteratorID'] : '';
+  } else if (rets.length >= 2000) {
+    throw new Error(step + ' query reached its row limit');
+  }
+  log(step + ': ' + rets.length + ' records' + (remaining == null ? '' : ', ' + remaining + ' remaining'));
 
   if (step === 'Customer') {
-    const rets = asArray_(msgsRs.CustomerQueryRs && msgsRs.CustomerQueryRs.CustomerRet);
-    checkTruncation_(step, rets.length);
     rets.forEach(function (c) {
       session.customers.push({
-        Id: String(c.ListID),
+        Id: String(c.ListID || ''),
         DisplayName: String(c.Name || ''),
-        // qbXML calls the colon-delimited parent:child path "FullName" -
-        // this is what QBO calls FullyQualifiedName, and the whole
-        // project-mapping design (customerByLeaf/leafName_ in Code.gs)
-        // depends on this surviving the reshape.
-        FullyQualifiedName: String(c.FullName || c.Name || '')
+        FullyQualifiedName: String(c.FullName || c.Name || ''),
+        ParentId: refId_(c.ParentRef), ParentName: refName_(c.ParentRef),
+        JobStartDate: c.JobStartDate || '',
+        JobNumber: customNumber_(c, 'Job Number'),
+        TaskNumber: customNumber_(c, 'Task Number')
       });
     });
-  } else if (step === 'Employee') {
-    const rets = asArray_(msgsRs.EmployeeQueryRs && msgsRs.EmployeeQueryRs.EmployeeRet);
-    checkTruncation_(step, rets.length);
-    rets.forEach(function (e) {
-      const id = String(e.ListID);
-      session.people.push({ Id: id, DisplayName: String(e.Name || ''), Type: 'Employee' });
-      session.listIdToType.set(id, 'Employee');
+  } else if (step === 'Employee' || step === 'Vendor') {
+    rets.forEach(function (p) {
+      const id = String(p.ListID || '');
+      session.people.push({ Id: id, DisplayName: String(p.Name || ''), Type: step });
+      if (id) session.listIdToType.set(id,
+        session.listIdToType.has(id) && session.listIdToType.get(id) !== step ? '' : step);
     });
-  } else if (step === 'Vendor') {
-    const rets = asArray_(msgsRs.VendorQueryRs && msgsRs.VendorQueryRs.VendorRet);
-    checkTruncation_(step, rets.length);
-    rets.forEach(function (v) {
-      const id = String(v.ListID);
-      session.people.push({ Id: id, DisplayName: String(v.Name || ''), Type: 'Vendor' });
-      session.listIdToType.set(id, 'Vendor');
+  } else if (step === 'Account') {
+    rets.forEach(function (a) {
+      if (a.ListID) session.accountTypes.set(a.ListID, a.AccountType);
+      if (a.FullName) session.accountTypes.set(a.FullName.toLowerCase(), a.AccountType);
     });
   } else if (step === 'TimeTracking') {
-    const rets = asArray_(msgsRs.TimeTrackingQueryRs && msgsRs.TimeTrackingQueryRs.TimeTrackingRet);
-    checkTruncation_(step, rets.length);
     rets.forEach(function (t) {
-      const entityListId = t.EntityRef ? String(t.EntityRef.ListID) : '';
+      const entityListId = refId_(t.EntityRef);
       // Cross-reference against the Employee/Vendor lists pulled earlier in
       // this same session - never guess. If the ListID matches neither (e.g.
       // an "Other Name" list entry, not supported yet), leave PersonType
@@ -291,19 +291,19 @@ function parseResponse_(step, xml, session) {
         TxnDate: String(t.TxnDate || ''),
         PersonType: personType,
         PersonId: entityListId,
-        PersonName: t.EntityRef ? String(t.EntityRef.FullName || '') : '',
-        CustomerId: t.CustomerRef ? String(t.CustomerRef.ListID) : '',
-        CustomerName: t.CustomerRef ? String(t.CustomerRef.FullName || '') : '',
+        PersonName: refName_(t.EntityRef),
+        CustomerId: refId_(t.CustomerRef),
+        CustomerName: refName_(t.CustomerRef),
+        ServiceItemId: refId_(t.ItemServiceRef),
+        ServiceItem: refName_(t.ItemServiceRef),
+        QuickBooksTimeRate: t.Rate == null ? null : Number(t.Rate),
         Hours: dur.hours,
         Minutes: dur.minutes,
         BillableStatus: String(t.BillableStatus || ''),
         Description: String(t.Notes || '')
       });
     });
-  } else if (step === 'Invoice' || step === 'CreditMemo') {
-    const rs = msgsRs[step + 'QueryRs'];
-    const rets = asArray_(rs && rs[step + 'Ret']);
-    checkTruncation_(step, rets.length);
+  } else if (INVOICE_STEPS.includes(step)) {
     // Subtotal is the amount billed before sales tax. A credit memo is pushed
     // negative so the Sheet can simply sum the Amount column to net billed.
     const sign = step === 'CreditMemo' ? -1 : 1;
@@ -313,11 +313,13 @@ function parseResponse_(step, xml, session) {
         Type: step,
         TxnDate: String(v.TxnDate || ''),
         RefNumber: String(v.RefNumber || ''),
-        CustomerId: v.CustomerRef ? String(v.CustomerRef.ListID) : '',
-        CustomerName: v.CustomerRef ? String(v.CustomerRef.FullName || '') : '',
+        CustomerId: refId_(v.CustomerRef),
+        CustomerName: refName_(v.CustomerRef),
         Amount: sign * (Number(v.Subtotal) || 0)
       });
     });
+  } else if (DIRECT_COST_STEPS.includes(step)) {
+    rets.forEach(record => parseDirectCosts_(step, record, session));
   }
 }
 
@@ -325,14 +327,8 @@ function parseResponse_(step, xml, session) {
 // Pushing the finished session to the Apps Script Web App
 // ---------------------------------------------------------------------------
 
-// Outcome of the most recently COMPLETED push, as a short one-liner. Reported
-// back to QBWC from closeConnection so it lands in the Web Connector's status
-// column and in QWCLog.txt. Deliberately the *previous* result rather than the
-// in-flight one: closeConnection arrives ~2s after the final
-// receiveResponseXML (see QWCLog 17:14:04 -> 17:14:06) and waiting on a push
-// that writes thousands of rows would add unbounded latency to a SOAP call
-// that currently always succeeds. Diagnostics are not worth risking the one
-// link in this chain that works.
+// QBWC closes its connection before Apps Script may finish writing the data.
+// Track the pending acknowledgement until the HTTPS response arrives.
 let lastPushResult = 'none yet in this agent run';
 
 /**
@@ -454,6 +450,14 @@ function classifyAppsScriptReply_(status, contentType, text) {
   }
 
   if (parsed && parsed.success === true) {
+    if (!Number.isInteger(parsed.directCosts)) {
+      return {
+        ok: false,
+        short: 'FAILED - deployed script did not acknowledge direct costs',
+        title: 'DIRECT COSTS NOT ACCEPTED BY APPS SCRIPT',
+        lines: ['Deploy the updated Code1.6.gs as a new version of the existing Web App, then sync again.']
+      };
+    }
     return {
       ok: true,
       short: 'OK - ' + parsed.timeEntries + ' time entries, ' + parsed.invoices +
@@ -486,12 +490,16 @@ async function pushToAppsScript_(session) {
     customers: session.customers,
     people: session.people,
     timeEntries: session.timeEntries,
-    invoices: session.invoices
+    invoices: session.invoices,
+    directCosts: Array.from(session.directCosts.values()),
+    timeFrom: session.timeFrom,
+    snapshotVersion: 2
   });
   const mb = (Buffer.byteLength(body, 'utf8') / 1048576).toFixed(2);
   log('Pushing', session.customers.length, 'customers,', session.people.length,
     'people,', session.timeEntries.length, 'time entries,', session.invoices.length,
-    'invoices/credit memos to Apps Script (' + mb + ' MB JSON)...');
+    'invoices/credit memos,', session.directCosts.size,
+    'direct cost lines to Apps Script (' + mb + ' MB JSON)...');
 
   let res;
   let text;
@@ -588,16 +596,21 @@ const sessions = new Map();
 function newSession_() {
   return {
     step: 0,
+    iteratorId: '',
+    timeFrom: fromDate_(),
+    error: '',
     customers: [],
     people: [],
     timeEntries: [],
     invoices: [],
+    directCosts: new Map(),
+    accountTypes: new Map(),
     listIdToType: new Map()
   };
 }
 
 function handleMethod_(method, params) {
-  if (method === 'serverVersion') return simpleResult_(method, '1.0');
+  if (method === 'serverVersion') return simpleResult_(method, AGENT_VERSION);
   if (method === 'clientVersion') return simpleResult_(method, ''); // '' = no warning, proceed
 
   if (method === 'authenticate') {
@@ -611,27 +624,33 @@ function handleMethod_(method, params) {
 
   if (method === 'sendRequestXML') {
     const session = sessions.get(params.ticket);
-    if (!session || session.step >= REQUEST_STEPS.length) return simpleResult_(method, '');
+    if (!session || session.error || session.step >= REQUEST_STEPS.length) return simpleResult_(method, '');
     const step = REQUEST_STEPS[session.step];
-    const req = buildRequest_(step);
-    log('sendRequestXML: step=' + step, '\n' + req);
+    const req = buildRequest_(step, session);
+    log('sendRequestXML: step=' + step, session.iteratorId ? '(continued)' : '(start)');
     return simpleResult_(method, req);
   }
 
   if (method === 'receiveResponseXML') {
     const session = sessions.get(params.ticket);
-    if (!session) return simpleResult_(method, '100');
+    if (!session || session.step >= REQUEST_STEPS.length) return simpleResult_(method, '100');
+    if (session.error) return simpleResult_(method, '-1');
     const step = REQUEST_STEPS[session.step];
-    log('receiveResponseXML: step=' + step, 'hresult=', params.hresult || '(none)',
-      '\n' + params.response);
-    if (!params.hresult) {
+    try {
+      if (params.hresult && Number(params.hresult) !== 0) {
+        throw new Error(step + ' query failed: ' + params.hresult + ' ' + (params.message || ''));
+      }
       parseResponse_(step, params.response, session);
-    } else {
-      log('WARN: qbXML error for step', step, params.hresult, params.message);
+    } catch (err) {
+      session.error = err.message;
+      lastPushResult = 'FAILED - ' + session.error;
+      banner_('PULL FAILED', [session.error, 'The previous complete sheet snapshot is still in place.']);
+      return simpleResult_(method, '-1');
     }
-    session.step += 1;
-    const progress = Math.round((session.step / REQUEST_STEPS.length) * 100);
+    if (!session.iteratorId) session.step += 1;
+    const progress = Math.max(1, Math.floor((session.step / REQUEST_STEPS.length) * 100));
     if (session.step >= REQUEST_STEPS.length) {
+      lastPushResult = 'pending Apps Script acknowledgement';
       pushToAppsScript_(session);
     }
     return simpleResult_(method, String(progress));
@@ -642,19 +661,15 @@ function handleMethod_(method, params) {
     return simpleResult_(method, 'done');
   }
 
-  if (method === 'getLastError') return simpleResult_(method, '');
+  if (method === 'getLastError') {
+    const session = sessions.get(params.ticket);
+    return simpleResult_(method, session ? session.error : '');
+  }
 
   if (method === 'closeConnection') {
     sessions.delete(params.ticket);
     log('closeConnection:', params.ticket);
-    // QBWC shows this string in its status column and writes it to QWCLog.txt.
-    // "Sync complete." on its own was actively misleading - it reported only
-    // that the qbXML round-trip worked, which it always did. Appending the last
-    // push outcome puts the part that actually broke in front of whoever is
-    // looking at the Web Connector. Note this is the PREVIOUS run's result when
-    // the current push is still in flight; the agent console always has the
-    // authoritative, current one.
-    return simpleResult_(method, 'Sync complete. Last push: ' + lastPushResult);
+    return simpleResult_(method, 'QuickBooks sheet push: ' + lastPushResult);
   }
 
   throw new Error('Unknown SOAP method: ' + method);
